@@ -5,6 +5,7 @@
 **A touch keyboard and trackpad for Windows 11 tablets.**<br>
 It takes the place of the built-in one, fixes your typos, and stays out of the way in a terminal.
 
+[![Download](https://img.shields.io/github/v/release/Kintoyyy/bramble?style=flat-square&label=download&color=4C8DFF)](https://github.com/Kintoyyy/bramble/releases/latest)
 ![Windows 11](https://img.shields.io/badge/Windows_11-ARM64-4C8DFF?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-E97B2E?style=flat-square&logo=rust&logoColor=white)
 ![One file](https://img.shields.io/badge/one_.exe-under_1_MB-35A85F?style=flat-square)
@@ -17,7 +18,7 @@ It takes the place of the built-in one, fixes your typos, and stays out of the w
   <img src="docs/images/modern-typing.png" alt="Bramble while typing: word suggestions on top, the last key lit up, and a finger moving on the trackpad" width="900">
 </picture>
 
-[Install](#install) · [Themes](#themes) · [Modes](#three-modes) · [Typing](#typing) · [Settings](#settings) · [Build](#build)
+**[Download](https://github.com/Kintoyyy/bramble/releases/latest/download/Bramble.exe)** · [Install](#install) · [Themes](#themes) · [Modes](#three-modes) · [Typing](#typing) · [Settings](#settings) · [Build](#build)
 
 </div>
 
@@ -110,15 +111,20 @@ Corrections and suggestions are for English.
 
 ## Install
 
-There is no ready-made download yet, so [build it](#build) first. Then run `bramble.exe` once, from
-anywhere. It
+**[Download Bramble.exe](https://github.com/Kintoyyy/bramble/releases/latest/download/Bramble.exe)**
+(Windows 11 on ARM64) and run it once, from anywhere. It
 
 1. copies itself to `%LOCALAPPDATA%\Programs\Bramble` and adds itself to the Start menu,
 2. starts with Windows, as a small floating button until you need it,
 3. stops the Windows keyboard from popping up, and opens itself when you tap a text box.
 
-Points 2 and 3 can be turned off under Settings > General. Running a newer `bramble.exe` updates it.
+Points 2 and 3 can be turned off under Settings > General. Running a newer `Bramble.exe` updates it.
 Exiting from the tray menu lets the Windows keyboard pop up again, so you are never left without one.
+
+> [!NOTE]
+> The file is not signed, so Windows may show "Windows protected your PC" the first time. If you
+> would rather not run it, [build it yourself](#build). Each
+> [release](https://github.com/Kintoyyy/bramble/releases) lists the SHA-256 of its file.
 
 <details>
 <summary><b>Remove it, or try it without installing</b></summary>
@@ -127,7 +133,7 @@ Exiting from the tray menu lets the Windows keyboard pop up again, so you are ne
 To remove Bramble, turn off "Start with Windows", exit from the tray menu, and delete
 `%LOCALAPPDATA%\Programs\Bramble`, `%APPDATA%\Bramble` and the Start menu shortcut.
 
-`bramble.exe --portable` runs it from where it is and changes nothing about Windows.
+`Bramble.exe --portable` runs it from where it is and changes nothing about Windows.
 
 </details>
 
@@ -140,7 +146,8 @@ To remove Bramble, turn off "Start with Windows", exit from the tray menu, and d
 
 ## Build
 
-You need [Rust](https://rustup.rs) with the `aarch64-pc-windows-gnullvm` toolchain, and
+Only needed if you want to change something, or would rather not use the download. You need
+[Rust](https://rustup.rs) with the `aarch64-pc-windows-gnullvm` toolchain, and
 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) for ARM64 with its `bin` folder on
 `PATH`. Visual Studio is not needed.
 
