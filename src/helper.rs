@@ -6,6 +6,7 @@
 
 #![allow(non_upper_case_globals)] // Windows' own constant names, used in patterns
 
+use bramble::apps::{Group, is_verbatim};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -34,7 +35,8 @@ pub enum Kind {
 pub enum News {
     /// `tapped`: this answers `look`, and the box is where the finger was.
     /// `left`: something that is not for typing has focus, and not just for a moment like a menu.
-    Field { kind: Kind, tapped: bool, answers_tap: bool, left: bool },
+    /// `group`: the kind of program, if someone is really working in it.
+    Field { kind: Kind, group: Option<Group>, tapped: bool, answers_tap: bool, left: bool },
     Spelling { id: u32, known: bool, words: Vec<String> },
 }
 
@@ -148,11 +150,12 @@ fn watch_boxes(own: Sender<Job>, inbox: &Receiver<Job>, outbox: &Outbox) -> Resu
         let focused = || uia.GetFocusedElementBuildCache(&wanted);
         let look = |answers_tap| {
             let found = focused().and_then(|e| {
-                let kind = classify(&e)?;
-                Ok((kind, under_pointer(&e), kind == Kind::Nothing && !is_menu(&e)))
+                let (kind, group) = classify(&e)?;
+                let menu = is_menu(&e);
+                Ok((kind, group.filter(|_| !menu), under_pointer(&e), kind == Kind::Nothing && !menu))
             });
-            let (kind, tapped, left) = found.unwrap_or_default();
-            outbox.tell(News::Field { kind, tapped, answers_tap, left });
+            let (kind, group, tapped, left) = found.unwrap_or_default();
+            outbox.tell(News::Field { kind, group, tapped, answers_tap, left });
         };
         look(false);
         while let Ok(mut job) = inbox.recv() {
@@ -178,15 +181,6 @@ fn watch_boxes(own: Sender<Job>, inbox: &Receiver<Job>, outbox: &Outbox) -> Resu
 
 // ---- what has focus ------------------------------------------------------
 
-/// Programs where every character counts.
-const VERBATIM: &[&str] = &[
-    "windowsterminal", "openconsole", "conhost", "cmd", "powershell", "pwsh", "mintty", "alacritty", "wezterm-gui",
-    "hyper", "tabby", "warp", "putty", "kitty", "mobaxterm", "termius", "securecrt", "xshell", "winbox", "winbox64",
-    "mstsc", "msrdc", "windows365", "vncviewer", "tvnviewer", "anydesk", "teamviewer", "rustdesk", "parsecd",
-    "moonlight", "virtualboxvm", "vmware", "vmconnect", "code", "cursor", "devenv", "idea64", "pycharm64",
-    "sublime_text", "notepad++", "gvim",
-];
-
 fn program(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -200,19 +194,23 @@ fn program(pid: u32) -> Option<String> {
     }
 }
 
-fn classify(e: &IUIAutomationElement) -> Result<Kind> {
+/// What the box is for, and what kind of program it is in.
+fn classify(e: &IUIAutomationElement) -> Result<(Kind, Option<Group>)> {
     unsafe {
+        let app = program(e.CachedProcessId()? as u32).unwrap_or_default();
+        let group = Group::of(&app);
         let control = e.CachedControlType()?;
         let class = e.CachedClassName().unwrap_or_default().to_string().to_lowercase();
         let name = e.CachedName().unwrap_or_default().to_string().to_lowercase();
         if e.CachedIsPassword()?.as_bool() {
-            return Ok(Kind::Secret);
+            return Ok((Kind::Secret, group));
         }
-        let app = program(e.CachedProcessId()? as u32).unwrap_or_default();
         // Terminals and code editors inside web pages and Electron apps.
-        let embedded = class.contains("xterm") || class.contains("inputarea") || class.contains("monaco") || name.contains("terminal");
-        if VERBATIM.contains(&&app[..]) || embedded {
-            return Ok(Kind::Verbatim);
+        let terminal = class.contains("xterm") || name.contains("terminal");
+        if terminal || is_verbatim(&app) || class.contains("inputarea") || class.contains("monaco") {
+            // A console in a web page is one all the same, but a remote session stays that.
+            let inside = terminal && group.is_some_and(|g| g != Group::Remote);
+            return Ok((Kind::Verbatim, if inside { Some(Group::Terminal) } else { group }));
         }
         let value: Result<IUIAutomationValuePattern> = e.GetCachedPatternAs(UIA_ValuePatternId);
         let read_only = value.and_then(|v| v.CachedIsReadOnly()).map(BOOL::as_bool);
@@ -223,7 +221,7 @@ fn classify(e: &IUIAutomationElement) -> Result<Kind> {
             UIA_DocumentControlTypeId | UIA_ComboBoxControlTypeId | UIA_GroupControlTypeId => !read_only.unwrap_or(true),
             _ => false,
         };
-        Ok(if editable { Kind::Text } else { Kind::Nothing })
+        Ok((if editable { Kind::Text } else { Kind::Nothing }, group))
     }
 }
 
@@ -246,7 +244,7 @@ fn under_pointer(e: &IUIAutomationElement) -> bool {
 /// Whether the text right before the cursor is `typed`, at the start of a word.
 fn in_place(e: &IUIAutomationElement, typed: &str) -> Option<bool> {
     unsafe {
-        if classify(e).ok()? != Kind::Text {
+        if classify(e).ok()?.0 != Kind::Text {
             return Some(false);
         }
         let text: IUIAutomationTextPattern = e.GetCachedPatternAs(UIA_TextPatternId).ok()?;

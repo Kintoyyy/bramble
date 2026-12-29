@@ -52,7 +52,7 @@ fn main() -> Result<()> {
                     fx.advance(from + i as f64 * 8.0);
                     let t = Instant::now();
                     rt.BeginDraw();
-                    let live = Live { fx, mods: &mods, caps: false, select: false, clips: false, contacts: &[], pad_left: false, pad_right: false, strip: None, popup: None, wheel: None, caption: None };
+                    let live = Live { fx, mods: &mods, caps: false, select: false, clips: false, commands: false, contacts: &[], pad_left: false, pad_right: false, strip: None, popup: None, wheel: None, caption: None };
                     p.paint_frame(&rt, &l, Look::default(), &base, None, &live)?;
                     rt.EndDraw(None, None)?;
                     each.push(t.elapsed().as_secs_f32() * 1000.0);

@@ -275,9 +275,9 @@ pub struct ClipPage {
 pub const HEADER_H: f32 = 56.0;
 const CARD_H: f32 = 112.0;
 /// Between the halves of the split keyboard there is less room.
-const COMPACT_W: f32 = 560.0;
+pub const COMPACT_W: f32 = 560.0;
 /// Lower than this, everything is a little less high.
-const LOW_H: f32 = 270.0;
+pub const LOW_H: f32 = 270.0;
 const COMPACT_HEADER_H: f32 = 50.0;
 const COMPACT_CARD_H: f32 = 92.0;
 /// Narrower than this it cannot be used.

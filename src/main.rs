@@ -116,7 +116,7 @@ fn arrange(hwnd: HWND) {
     let monitor = dock::screen(hwnd).rcMonitor;
     let Some((settings, room, appears)) = with(|a| {
         a.release_all();
-        a.settle_pad();
+        a.settle_focus();
         a.short = (monitor.right - monitor.left).min(monitor.bottom - monitor.top) as f32;
         (a.shown(), a.needs_room(), !std::mem::replace(&mut a.visible, true))
     }) else {
@@ -286,11 +286,15 @@ fn news(hwnd: HWND) {
         while let Ok(news) = a.typing.helper.news.try_recv() {
             match news {
                 News::Spelling { id, known, words } => a.typing.spelled(id, known, words, &a.settings),
-                News::Field { kind, tapped, answers_tap, left } => {
+                News::Field { kind, group, tapped, answers_tap, left } => {
                     if !answers_tap || kind != a.typing.kind {
                         a.typing.forget();
                     }
                     a.typing.kind = kind;
+                    // The taskbar and menus are on the way to a program, not one of their own.
+                    if let Some(g) = group.filter(|_| !dock::on_taskbar() && !dock::in_menu()) {
+                        a.enter_program(g);
+                    }
                     if a.focus_moved() && a.visible {
                         unsafe { SetTimer(Some(hwnd), TIMER_PAD, PAD_MS, None) };
                     }
@@ -354,7 +358,7 @@ fn own_touch(msg: u32, id: u32, at: POINT) -> bool {
 
 // ---- looks ---------------------------------------------------------------
 
-/// The Glass theme needs the wallpaper; the others do not pay for it.
+/// Frosted themes need the wallpaper; the others do not pay for it.
 fn load_wallpaper(hwnd: HWND) {
     let wanted = with(|a| a.settings.mode != Mode::Mini && a.painter.theme.style == Style::Frosted && a.wallpaper.is_none());
     if wanted != Some(true) {
@@ -437,13 +441,14 @@ fn set_corners(hwnd: HWND, round: bool) {
     }
 }
 
-/// What shows behind the window. Docked, the Glass theme draws the blurred wallpaper itself;
+/// What shows behind the window. Docked, a frosted theme draws the blurred wallpaper itself;
 /// floating over apps it asks Windows for acrylic. The documented backdrop API turns itself
 /// off for windows without focus, which this one never has, so this uses the call the taskbar
 /// uses. With "Transparency effects" off in Windows settings acrylic is a solid colour, so
 /// then it is plain see-through instead.
 fn set_backdrop(hwnd: HWND) {
-    let Some((style, drawn)) = with(|a| (a.painter.theme.style, a.wallpaper.is_some() && a.settings.mode != Mode::Mini)) else { return };
+    let look = with(|a| (a.painter.theme.style, a.painter.theme.background.1 > 0.0, a.wallpaper.is_some() && a.settings.mode != Mode::Mini));
+    let Some((style, tinted, drawn)) = look else { return };
     let drawn = drawn && hwnd != PILL.get();
     #[repr(C)]
     struct AccentPolicy {
@@ -467,9 +472,10 @@ fn set_backdrop(hwnd: HWND) {
 
     let (state, tint) = match style {
         Style::Frosted if drawn => (DISABLED, 0),
-        Style::Frosted if transparency_effects() => (ACRYLIC, 0x4020_140D),
+        Style::Frosted if transparency_effects() => (ACRYLIC, if tinted { 0x4020_140D } else { 0x0100_0000 }),
         // Nothing softens what is behind, so darken it more to keep the keys readable.
-        Style::Frosted => (SEE_THROUGH, 0x7020_140D),
+        Style::Frosted if tinted => (SEE_THROUGH, 0x7020_140D),
+        Style::Frosted => (SEE_THROUGH, 0x0100_0000),
         Style::Clear => (SEE_THROUGH, 0x0100_0000),
         _ => (DISABLED, 0),
     };
@@ -520,6 +526,9 @@ fn run(hwnd: HWND, command: Command) {
         },
         Command::Website => unsafe {
             ShellExecuteW(None, w!("open"), &HSTRING::from(bramble::about::WEBSITE), None, None, SW_SHOWNORMAL);
+        },
+        Command::TouchSettings => unsafe {
+            ShellExecuteW(None, w!("open"), w!("ms-settings:devices-touch"), None, None, SW_SHOWNORMAL);
         },
         Command::ThemeFolder => {
             if let Some(folder) = Settings::themes_folder() {
@@ -644,6 +653,9 @@ fn pointer(hwnd: HWND, msg: u32, wparam: WPARAM) {
         run(hwnd, c);
     }
     OWN_INPUT.set(input::last_input());
+    if with(|a| std::mem::take(&mut a.caption_new)) == Some(true) {
+        unsafe { SetTimer(Some(hwnd), TIMER_CAPTION, CAPTION_MS, None) };
+    }
     if msg != WM_POINTERUPDATE {
         if with(|a| a.pad_pending()).unwrap_or(false) {
             unsafe { SetTimer(Some(hwnd), TIMER_TAP, 15, None) };
@@ -656,9 +668,6 @@ fn pointer(hwnd: HWND, msg: u32, wparam: WPARAM) {
             }
             if std::mem::take(&mut a.unsaved) {
                 a.settings.save();
-            }
-            if msg == WM_POINTERDOWN && a.caption.is_some() {
-                unsafe { SetTimer(Some(hwnd), TIMER_CAPTION, CAPTION_MS, None) };
             }
         });
         if msg != WM_POINTERDOWN {
@@ -677,9 +686,9 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => pointer(hwnd, msg, wparam),
             WM_POINTERACTIVATE | WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER if wparam.0 == TIMER_REPEAT => {
-                let every = with(|a| (a.repeat(), a.page_open(), a.settings.repeat_every_ms()));
-                if let Some((true, page, ms)) = every {
-                    SetTimer(Some(hwnd), TIMER_REPEAT, if page { 70 } else { ms }, None);
+                let every = with(|a| (a.repeat(), if a.page_open() { 70 } else { a.settings.repeat_every_ms() }, a.page_shown()));
+                if let Some((true, ms, page)) = every {
+                    SetTimer(Some(hwnd), TIMER_REPEAT, ms, None);
                     if page {
                         repaint(hwnd);
                     }
@@ -717,6 +726,9 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let _ = KillTimer(Some(hwnd), TIMER_PAD);
                     if with(|a| a.visible && a.focus_moved()) == Some(true) {
                         arrange(hwnd);
+                        if with(|a| std::mem::take(&mut a.caption_new)) == Some(true) {
+                            SetTimer(Some(hwnd), TIMER_CAPTION, CAPTION_MS, None);
+                        }
                     }
                 }
             }

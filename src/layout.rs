@@ -71,6 +71,7 @@ pub enum Control {
     Trackpad,
     Navigate,
     Clipboard,
+    Commands,
     Settings,
 }
 
@@ -214,6 +215,13 @@ pub const TOOLS: &[(&str, Key)] = &[
     ("mute", icon("\u{E74F}", "Mute", Action::Key(vk::VOLUME_MUTE))),
     ("quieter", QUIETER),
     ("louder", LOUDER),
+    ("commands", control("\u{E943}", "Commands", Control::Commands)),
+    ("back", chord("\u{E72B}", "Back", &[ALT, vk::LEFT])),
+    ("forward", chord("\u{E72A}", "Forward", &[ALT, vk::RIGHT])),
+    ("close_tab", chord("\u{E711}", "Close tab", &[CTRL, c(b'W')])),
+    ("next_tab", chord("\u{E8AB}", "Next tab", &[CTRL, vk::TAB])),
+    ("reopen_tab", chord("\u{E81C}", "Reopen tab", &[CTRL, SHIFT, c(b'T')])),
+    ("task_view", chord("\u{E8A9}", "Task view", &[WIN, vk::TAB])),
 ];
 
 /// Whether something is playing, which brings its buttons to the action bar.
@@ -645,7 +653,7 @@ pub struct Layout {
     pub strip: Rect,
     /// Free part of the action bar, where the name of a pressed button or a song is shown.
     pub caption: Rect,
-    /// Where the clipboard is while it is open: in the place of the trackpad.
+    /// Where the clipboard or the command keys are while open: in the place of the trackpad.
     pub side: Option<Rect>,
     /// The part with the buttons for whatever is playing; empty if nothing is.
     pub media: Rect,

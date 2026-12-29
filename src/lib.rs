@@ -2,9 +2,12 @@
 
 pub mod about;
 pub mod aim;
+pub mod apps;
 pub mod bar;
 pub mod clips;
+pub mod commands;
 pub mod editor;
+pub mod gestures;
 pub mod hold;
 pub mod layout;
 pub mod mods;

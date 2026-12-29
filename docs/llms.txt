@@ -1,0 +1,43 @@
+# Bramble
+
+> Bramble is a free, open-source on-screen touch keyboard for Windows 11 tablets on ARM64, with a trackpad beside the keys. It replaces the built-in touch keyboard. It is one .exe under 1 MB, written in Rust, and has no network code.
+
+Bramble is made for people who use a tablet as a computer, above all for servers, SSH, terminals and Remote Desktop. It was built on and for the Xiaomi Pad 5 (Nabu) running Windows 11 on ARM.
+
+## Facts
+
+- Runs on: Windows 11 on ARM64. There is no build for Intel or AMD processors. Only tested on the Xiaomi Pad 5 so far.
+- Price and license: free, MIT License.
+- Privacy: nothing that is typed leaves the tablet. In terminals, remote sessions, code editors and password boxes nothing is corrected, suggested or remembered.
+- Language: corrections and suggestions are for English.
+- The .exe is not signed, so Windows may show "Windows protected your PC" the first time. Each release lists the SHA-256 of its file.
+
+## What it does
+
+- Full keyboard with Esc, Tab, Ctrl, Alt, Win, arrows and optional F1 to F12. Three modes: full, split for two thumbs, and a small floating one.
+- Trackpad: tap to click, two-finger tap to right-click, two fingers to scroll, swipe sideways for back and forward, tap then drag to drag. A slim strip beside it scrolls with one thumb. Its shortcuts can be changed.
+- Clipboard history with pictures and long texts. Clips can be pinned, or typed out key by key where pasting does not work.
+- Command keys: saved commands that are typed with one tap.
+- A setup for each kind of app: F1 to F12 in terminals, the trackpad in browsers and remote sessions, and an action bar for each.
+- Typo correction, word suggestions, and other characters when a key is held.
+- Fifteen themes, a theme editor, and an action bar with 45 buttons to choose from.
+
+## Install
+
+1. Download Bramble.exe and run it once, from anywhere. It installs for the current user, starts at sign-in, and opens when a text box is tapped.
+2. To try it without installing, run `Bramble.exe --portable`.
+3. To remove it, turn off "Start with Windows" in its settings, exit from the tray menu, and delete `%LOCALAPPDATA%\Programs\Bramble`, `%APPDATA%\Bramble` and the Start menu shortcut.
+
+## Limits
+
+- The Windows sign-in screen and UAC prompts always use the Windows keyboard.
+- To type into programs that run as administrator, choose "Restart as administrator" in Bramble's tray menu.
+
+## Links
+
+- [Website with a keyboard to try](https://kintoyyy.github.io/bramble/)
+- [Source code and full documentation](https://github.com/Kintoyyy/bramble)
+- [Documentation as plain Markdown](https://raw.githubusercontent.com/Kintoyyy/bramble/main/README.md)
+- [Download the latest version](https://github.com/Kintoyyy/bramble/releases/latest/download/Bramble.exe)
+- [All releases](https://github.com/Kintoyyy/bramble/releases)
+- [Report a problem](https://github.com/Kintoyyy/bramble/issues)

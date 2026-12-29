@@ -121,6 +121,9 @@ impl Batch {
             Out::Up(Button::Left) => self.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0),
             Out::Down(Button::Right) => self.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0),
             Out::Up(Button::Right) => self.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0),
+            Out::Down(Button::Middle) => self.mouse_event(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0),
+            Out::Up(Button::Middle) => self.mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0),
+            Out::Gesture(_) => {} // the settings say what to do
             Out::Back | Out::Forward => {
                 let which = if out == Out::Back { XBUTTON1 } else { XBUTTON2 };
                 self.mouse_event(MOUSEEVENTF_XDOWN, 0, 0, which as i32);

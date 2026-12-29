@@ -15,6 +15,8 @@ pub enum Button {
     Reset,
     Website,
     Bar,
+    Gestures,
+    Commands,
 }
 
 impl Button {
@@ -26,6 +28,8 @@ impl Button {
             Button::Reset => "Reset all settings",
             Button::Website => "Source code on GitHub",
             Button::Bar => "Customize action bar",
+            Button::Gestures => "Trackpad shortcuts",
+            Button::Commands => "Command keys",
         }
     }
 }
@@ -171,13 +175,16 @@ impl Panel {
 
     fn arrange_themes(&mut self, own: usize) {
         let px = |d: f32| (d * self.scale).round();
-        let (b, gap) = (self.body, px(8.0));
+        let (all, gap) = (self.body, px(8.0));
+        let first = Rect { h: px(48.0), ..all };
+        self.rows = vec![Self::row(Item::Behind, first, self.scale)];
+        let b = Rect { y: first.bottom() + gap, h: all.h - first.h - gap, ..all };
         let columns = ((b.w / self.scale / 172.0) as usize).max(3);
         let w = ((b.w - gap * (columns - 1) as f32) / columns as f32).floor();
         let count = ThemeId::ALL.len() + own;
         let new = (own < MAX_OWN).then_some(Button::NewTheme);
         let rows = (count + 1 + new.iter().len()).div_ceil(columns) as f32;
-        let (low, high) = (px(104.0), px(168.0));
+        let (low, high) = (px(88.0), px(168.0));
         let mut h = ((b.h + gap) / rows - gap).floor();
         if h < low {
             // Not all of them fit: half a row at the bottom shows that there are more.
@@ -196,10 +203,13 @@ impl Panel {
 
     fn arrange_rows(&mut self) {
         let px = |d: f32| (d * self.scale).round();
-        let items: Vec<Item> = SPECS.iter().filter(|s| s.tab == self.tab).map(|s| s.item).collect();
+        // What two fingers do sideways is with the other shortcuts.
+        let items: Vec<Item> = SPECS.iter().filter(|s| s.tab == self.tab && s.item != Item::Swipe).map(|s| s.item).collect();
         let actions: &[Button] = match self.tab {
-            Tab::Keys => &[Button::Bar],
+            Tab::Keys => &[Button::Bar, Button::Commands],
             Tab::Typing => &[Button::Forget],
+            Tab::Trackpad => &[Button::Gestures],
+            Tab::Apps => &[Button::Bar],
             Tab::General => &[Button::Reset],
             _ => &[],
         };
@@ -217,7 +227,7 @@ impl Panel {
         self.scroll.limit(row_h * per_column as f32 - gap - b.h);
     }
 
-    fn row(item: Item, card: Rect, scale: f32) -> Row {
+    pub fn row(item: Item, card: Rect, scale: f32) -> Row {
         let px = |d: f32| (d * scale).round();
         let pad = px(14.0);
         let mut row = Row { item, card, title: card, choices: Vec::new(), switch: None, slider: None };
@@ -282,6 +292,9 @@ impl Panel {
 
     /// Whether a card is the first or the last one of its column.
     pub fn ends(&self, card: Rect) -> (bool, bool) {
+        if self.tab == Tab::Themes {
+            return (true, true); // the only one that is not a tile
+        }
         let mut column = self.rows.iter().map(|r| r.card).chain(self.buttons.iter().map(|b| b.1)).chain(self.notes.iter().map(|n| n.card)).filter(|r| r.x == card.x);
         let first = column.clone().all(|r| r.y >= card.y);
         (first, column.all(|r| r.y <= card.y))
@@ -369,7 +382,7 @@ mod tests {
                     assert_eq!(p.hit(x, y), Some(PanelTarget::Button(b)));
                 }
             }
-            assert_eq!(seen, SPECS.len() - 1, "every setting but the theme is a row on some tab");
+            assert_eq!(seen, SPECS.len() - 2, "all but the theme and the swipe are a row on some tab");
         }
     }
 

@@ -235,8 +235,11 @@ impl Editor {
             }
             Knob::Saturation => self.hsv.1 = to,
             Knob::Brightness => self.hsv.2 = to,
-            // Something has to be left to see.
-            Knob::Solidity => return self.set_ink((self.ink().0, to.max(0.05))),
+            // Something has to be left to see of the keys, but there may be nothing behind them.
+            Knob::Solidity => {
+                let least = if self.part == Part::Background { 0.0 } else { 0.05 };
+                return self.set_ink((self.ink().0, to.max(least)));
+            }
             Knob::Edge => self.recipe.edge = to,
             Knob::Shadow => self.recipe.shadow = to,
         }
@@ -323,12 +326,15 @@ mod tests {
     }
 
     #[test]
-    fn a_solid_theme_has_no_see_through_background() {
+    fn only_the_background_can_be_nothing_at_all() {
         let mut e = editor(ThemeId::Modern, 1600.0, 510.0);
         assert!(!e.applies(Knob::Solidity));
         e.recipe.style = Style::Frosted;
         assert!(e.applies(Knob::Solidity));
         e.turn(Knob::Solidity, 0.0);
-        assert!(e.recipe.background.1 > 0.0);
+        assert_eq!(e.recipe.background.1, 0.0);
+        e.choose(Part::Key);
+        e.turn(Knob::Solidity, 0.0);
+        assert!(e.recipe.key.1 > 0.0);
     }
 }

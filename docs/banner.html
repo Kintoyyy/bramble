@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bramble banner</title>
+<!--
+  Source of images/banner.png. After changing it, run this in the docs folder:
+  msedge --headless --hide-scrollbars -force-device-scale-factor=2 -window-size=1280,560
+         -default-background-color=00000000 -screenshot=images\banner.png banner.html
+  (each of these options starts with two dashes)
+  images/social.png, for links to the website, is banner.html#social at a scale of 1 and 1280,640.
+-->
+<style>
+  * { margin: 0; box-sizing: border-box }
+  html, body { background: transparent }
+  .banner {
+    position: relative; width: 1280px; height: 560px; overflow: hidden; border-radius: 32px;
+    background: #0d0e1a; color: #fff;
+    font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  }
+  .glow { position: absolute; border-radius: 50%; filter: blur(90px) }
+  .blue { width: 620px; height: 420px; left: -140px; top: -170px; background: #2f63e0; opacity: .60 }
+  .violet { width: 640px; height: 460px; left: 420px; top: -230px; background: #7a3fe0; opacity: .52 }
+  .pink { width: 520px; height: 420px; right: -150px; top: -60px; background: #c2417c; opacity: .46 }
+  .floor { width: 1180px; height: 300px; left: 50px; bottom: 90px; background: #3f6fe0; opacity: .34 }
+  .head { position: absolute; inset: 40px 0 auto; text-align: center }
+  .name { display: inline-flex; align-items: center; gap: 14px; font-size: 92px; line-height: 1; font-weight: 600; letter-spacing: -.035em }
+  .name svg { width: 92px; height: 98px }
+  .line { margin-top: 16px; font-size: 27px; line-height: 1.3; color: #d6dbf0; letter-spacing: -.005em }
+  .stage { position: absolute; inset: 0; perspective: 1500px; perspective-origin: 50% 10% }
+  .kb { position: absolute; left: 50%; width: 1040px; border-radius: 18px; transform-origin: 50% 0; box-shadow: 0 0 0 1px #ffffff2e }
+  .kb { top: 238px; margin-left: -520px; transform: rotateX(36deg) }
+  .edge { position: absolute; inset: 0; border-radius: 32px; box-shadow: inset 0 0 0 1px #ffffff1a }
+  .social .banner { height: 640px; border-radius: 0 }
+  .social .head { top: 64px }
+  .social .kb { top: 276px }
+  .social .edge { display: none }
+</style>
+<script>if (location.hash === '#social') document.documentElement.className = 'social';</script>
+<div class="banner">
+  <i class="glow blue"></i><i class="glow violet"></i><i class="glow pink"></i><i class="glow floor"></i>
+  <div class="stage">
+    <img class="kb" src="images/modern-typing.png" alt="">
+  </div>
+  <div class="head">
+    <div class="name">
+      <!-- A blackberry made of key caps: a bramble is where they grow. -->
+      <svg viewBox="0 0 92 98">
+        <defs>
+          <linearGradient id="berry" x1="0" y1="20" x2="70" y2="98" gradientUnits="userSpaceOnUse">
+            <stop stop-color="#8fb6ff"/><stop offset=".5" stop-color="#8d6bff"/><stop offset="1" stop-color="#d9508f"/>
+          </linearGradient>
+        </defs>
+        <path d="M46 22C46 9 55 1 71 1c0 14-9 22-25 22Z" fill="#5fd08a"/>
+        <path d="M44 22C43 13 36 7 25 7c0 10 7 16 19 16Z" fill="#3fae6c"/>
+        <g fill="url(#berry)">
+          <rect x="13" y="26" width="20" height="20" rx="6.5"/><rect x="36" y="26" width="20" height="20" rx="6.5"/><rect x="59" y="26" width="20" height="20" rx="6.5"/>
+          <rect x="13" y="49" width="20" height="20" rx="6.5"/><rect x="36" y="49" width="20" height="20" rx="6.5"/><rect x="59" y="49" width="20" height="20" rx="6.5"/>
+          <rect x="24.5" y="72" width="20" height="20" rx="6.5"/><rect x="47.5" y="72" width="20" height="20" rx="6.5"/>
+        </g>
+      </svg>
+      Bramble
+    </div>
+    <div class="line">The touch keyboard and trackpad for Windows 11 tablets</div>
+  </div>
+  <div class="edge"></div>
+</div>

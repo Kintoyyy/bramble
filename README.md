@@ -1,9 +1,11 @@
 <div align="center">
 
-# Bramble
+<h1><img src="docs/images/banner.png" alt="Bramble: the touch keyboard and trackpad for Windows 11 tablets" width="100%"></h1>
 
-**A touch keyboard and trackpad for Windows 11 tablets.**<br>
-It takes the place of the built-in one, fixes your typos, and stays out of the way in a terminal.
+A free on-screen keyboard for Windows 11 tablets, with a trackpad beside the keys. It takes the
+place of the built-in touch keyboard, fixes your typos, and stays out of the way in a terminal.
+
+**[Try it in your browser](https://kintoyyy.github.io/bramble/)**
 
 [![Download](https://img.shields.io/github/v/release/Kintoyyy/bramble?style=flat-square&label=download&color=4C8DFF)](https://github.com/Kintoyyy/bramble/releases/latest)
 ![Windows 11](https://img.shields.io/badge/Windows_11-ARM64-4C8DFF?style=flat-square)
@@ -16,7 +18,7 @@ It takes the place of the built-in one, fixes your typos, and stays out of the w
 
 <img src="docs/images/demo.gif" alt="A tour of Bramble: word suggestions, holding a key for accents, the trackpad and its scroll strip, the clipboard, split and mini mode, media buttons and themes" width="900">
 
-**[Download](https://github.com/Kintoyyy/bramble/releases/latest/download/Bramble.exe)** · [Install](#install) · [Themes](#themes) · [Modes](#three-modes) · [Typing](#typing) · [Trackpad](#trackpad) · [Clipboard](#clipboard) · [Action bar](#action-bar) · [Settings](#settings) · [Build](#build)
+**[Download](https://github.com/Kintoyyy/bramble/releases/latest/download/Bramble.exe)** · [Install](#install) · [Themes](#themes) · [Modes](#three-modes) · [Typing](#typing) · [Trackpad](#trackpad) · [Clipboard](#clipboard) · [Command keys](#command-keys) · [Apps](#a-setup-for-each-app) · [Action bar](#action-bar) · [Settings](#settings) · [Build](#build)
 
 </div>
 
@@ -35,6 +37,8 @@ built on and for the Xiaomi Pad 5 (Nabu) running Windows 11 on ARM.
 - **Hold a key** for its symbol or accents, like on a phone.
 - **A clipboard that remembers:** long texts and pictures, one tap to paste, pin what you use often.
 - **Select, Copy and Paste** always one tap away, and safe in a terminal.
+- **Command keys:** save a command once, then type it with one tap.
+- **Adapts to the app:** F1 to F12 in a terminal, the trackpad in a browser, or whatever you choose.
 - **Your own action bar,** with pause, next and volume while something plays.
 - **Navigation page** for apps and websites: back, tabs, find, zoom, snap, switch app.
 - **Learns how you type:** fixes typos and gets used to where your taps land.
@@ -46,7 +50,9 @@ Fifteen themes and six accent colors, or make your own.
 
 ![All fifteen themes: Modern, Light, Glass, Clear, BlackBerry, Onyx, Midnight, Ocean, Forest, Terminal, Sunset, Aurora, Ice, Sakura and Sand](docs/images/themes.png)
 
-Glass and Clear let your wallpaper or the desktop shine through.
+Glass and Clear have nothing behind their keys, so your wallpaper shows as it is, and so does
+anything else that is open there. Settings > Themes > "Glass and Clear background" can blur it or
+add a dark tint instead.
 
 Tap the pencil on any theme to change its colors, transparency, key edges and shadow. A built-in
 theme stays as it is; you edit a copy. Your themes are small text files in
@@ -127,12 +133,25 @@ Corrections and suggestions are for English.
 | On the trackpad | |
 | --- | --- |
 | One finger | Move the pointer. Slow movements are finer. |
-| Tap / two-finger tap | Click / right-click |
+| Tap | Click |
+| Two-finger tap, or hold still and lift | Right-click |
 | Two fingers up or down | Scroll. Flick to keep rolling, touch to stop. Hold Ctrl to zoom. |
-| Two fingers left / right | Back / forward in browsers. Settings can swap the two, or scroll sideways instead. |
+| Two fingers left / right | Back / forward in browsers. This can be swapped, or scroll sideways instead. |
 | Tap, then drag | Drag |
 
 The pointer hides three seconds after you let go. That time can be changed too.
+
+### Shortcuts
+
+Settings > Trackpad > "Trackpad shortcuts" gives each of these a mouse button or any button of the
+action bar: holding still, tapping or holding with two fingers, tapping one of the two top corners,
+and tapping or swiping with three fingers.
+
+![Trackpad shortcuts](docs/images/modern-gestures.png)
+
+Windows uses three fingers on the screen itself, to switch apps for example. To have them here,
+turn off "Three- and four-finger touch gestures" in Windows under Bluetooth & devices > Touch. The
+button at the bottom of that page takes you there.
 
 **The slim strip beside it** scrolls with one thumb, so you can hold the tablet with both hands. It
 works like a scroll bar: slide down to go down, flick to keep rolling, tap an arrow for one step or
@@ -153,10 +172,39 @@ trackpad's place, so you can keep typing, and the trackpad comes back once you h
 Clips are kept in memory and are gone when Bramble exits; only pinned ones are saved, in
 `%APPDATA%\Bramble\clips`. What password managers mark as private is never read.
 
+## Command keys
+
+Save the commands you type every day and give them a name. One tap types the whole command and, if
+you like, presses Enter. The page opens in the trackpad's place, and Bramble's own keys fill in a new
+one.
+
+![Command keys](docs/images/modern-commands.png)
+
+It opens from Settings > Keyboard > "Command keys", or from the **Commands** button, which is on the
+action bar in terminals and remote sessions and can be added anywhere else.
+
+They are kept in `%APPDATA%\Bramble\commands.txt`, one on each line, so you can also edit them there.
+It is a plain text file: do not put passwords in it.
+
+## A setup for each app
+
+Bramble changes with the app you are in, and back again when you leave.
+
+| | F1 to F12 | Trackpad | Action bar |
+| --- | --- | --- | --- |
+| **Terminals** | On | As usual | Commands, find, zoom, new tab, Stop |
+| **Remote sessions** | As usual | On | Commands, cut, undo, Stop |
+| **Browsers** | As usual | On | Back, forward, reload, find, tabs |
+
+![In a terminal](docs/images/modern-terminal.png)
+
+Every part of this can be changed or set to "As usual" under Settings > Apps. If you show or hide
+the trackpad by hand, that holds until you go to another kind of app.
+
 ## Action bar
 
-Settings > Keyboard > "Customize action bar" lets you choose from 38 buttons. Tap one to add or
-remove it, drag it to move it.
+Settings > Keyboard > "Customize action bar" lets you choose from 45 buttons. Tap one to add or
+remove it, drag it to move it. Terminals, remote sessions and browsers can each have a bar of their own.
 
 ![Arranging the action bar](docs/images/modern-bar.png)
 
@@ -236,8 +284,9 @@ cargo test
 | --- | --- |
 | `cargo run --example snapshot -- <folder>` | Draws every theme and settings page to PNG files, including the pictures above |
 | `cargo run --example demo -- <file.gif>` | Makes the animation at the top of this page |
+| `cargo run --example website -- docs/data.js` | Writes the keys and themes that the [website](https://kintoyyy.github.io/bramble/) uses |
 | `cargo run --example paint_time` | Measures how long drawing takes |
-| `cargo run --example e2e -- <bramble.exe> <folder>` | Drives the real keyboard with simulated touches for a few minutes. Exit Bramble first, and leave the tablet alone while it runs. |
+| `cargo run --example e2e -- <bramble.exe> <folder>` | Drives the real keyboard with simulated touches for a few minutes. Exit Bramble first, and leave the tablet alone while it runs. With `new` at the end it only checks the latest features, in under a minute. |
 
 </details>
 
@@ -249,20 +298,24 @@ cargo test
 | --- | --- |
 | `src/layout.rs` | Keys, modes and geometry. Change keys here. |
 | `src/settings.rs`, `panel.rs` | Every setting with its default, and the settings screen |
-| `src/theme.rs`, `wallpaper.rs` | Colors, and the blurred wallpaper behind Glass |
+| `src/theme.rs`, `wallpaper.rs` | Colors, and the blurred wallpaper behind frosted themes |
 | `src/render.rs`, `render/`, `motion.rs` | Drawing (Direct2D), Material Design controls and animations |
 | `src/app/page.rs`, `editor.rs`, `scroll.rs` | Pages that replace the keys, the theme editor, scrolling them |
 | `src/bar.rs`, `media.rs` | The action bar and arranging it, and knowing what is playing |
 | `src/clips.rs`, `clipboard.rs` | The clipboard, and following the one of Windows |
+| `src/commands.rs` | Command keys and the page they are on |
+| `src/apps.rs` | Which programs are terminals, remote sessions or browsers |
 | `src/hold.rs` | Other characters of a key that is held |
 | `src/words.rs`, `words.txt`, `aim.rs` | Finding the word that was meant, and learning how taps miss |
-| `src/mods.rs`, `slide.rs`, `trackpad.rs`, `pointer.rs` | Sticky modifiers, space-bar sliding, gestures, keeping the pointer off the keyboard |
+| `src/mods.rs`, `slide.rs`, `trackpad.rs`, `gestures.rs`, `pointer.rs` | Sticky modifiers, space-bar sliding, the trackpad and its shortcuts, keeping the pointer off the keyboard |
 | `src/app.rs`, `typing.rs` | What each finger does and sends, and the word being typed |
 | `src/helper.rs` | Asks Windows about the text box and about spelling |
 | `src/setup.rs`, `autostart.rs` | Installing, starting at sign-in, replacing the Windows keyboard |
 | `src/dock.rs` | Reserving screen space, moving windows out of the way |
 | `src/main.rs`, `tray.rs`, `input.rs` | Windows and timers, tray menu, sending keys |
 | `src/about.rs` | Version, license and credits for the About page |
+| `docs/` | The website, with a small copy of the keyboard in `keyboard.js`, and `llms.txt`, a summary for AI assistants |
+| `AGENTS.md` | Notes for AI coding assistants |
 
 </details>
 

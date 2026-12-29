@@ -1,16 +1,21 @@
 //! Turns finger contacts on the trackpad into mouse output.
 //!
-//! One finger moves, tap clicks, tap-then-drag drags, two fingers scroll,
-//! two fingers sideways go back and forward, two-finger tap right-clicks. In select mode the first slide presses the left button
-//! and keeps it down across finger lifts, so long selections do not need a long pad.
+//! One finger moves, tap clicks, tap-then-drag drags, two fingers scroll, two fingers sideways
+//! go back and forward. In select mode the first slide presses the left button and keeps it down
+//! across finger lifts, so long selections do not need a long pad. Everything else is a `Gesture`,
+//! and the settings say what that does.
 //!
 //! Three things keep the pointer precise: slow movement is scaled down, shaky contacts are
 //! smoothed, and the little jump a finger makes while lifting off is taken back.
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+use crate::gestures::Gesture;
+use crate::layout::Rect;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
     Right,
+    Middle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,6 +28,7 @@ pub enum Out {
     /// To the previous or next page, as with the side buttons of a mouse.
     Back,
     Forward,
+    Gesture(Gesture),
 }
 
 /// What two fingers moving sideways do.
@@ -35,6 +41,13 @@ pub enum Swipe {
 }
 
 const TAP_MS: u32 = 220;
+/// Fingers that rest this long and lift without having moved mean something by it. If they move
+/// after all, they just took a moment to find the pointer.
+pub const HOLD_MS: u32 = 480;
+/// But not if they were forgotten there.
+const FORGOTTEN_MS: u32 = 4000;
+/// Size of the corners of the trackpad.
+const CORNER: f32 = 48.0;
 /// After a tap the button stays down this long, so a finger coming back can drag.
 pub const TAP_HOLD_MS: u32 = 170;
 const SLOP: f32 = 9.0;
@@ -77,6 +90,8 @@ pub struct Feel {
     pub momentum: f32,
     pub scroll_reversed: bool,
     pub swipe: Swipe,
+    /// Whether the left and the right corner at the top have something of their own to do.
+    pub corners: [bool; 2],
 }
 
 impl Default for Feel {
@@ -90,6 +105,7 @@ impl Default for Feel {
             momentum: 1.0,
             scroll_reversed: false,
             swipe: Swipe::default(),
+            corners: [false; 2],
         }
     }
 }
@@ -166,6 +182,8 @@ enum Course {
 pub struct Trackpad {
     pub scale: f32,
     pub feel: Feel,
+    /// Where it is, in the same coordinates as the fingers.
+    pub area: Rect,
     /// Pointer movement of the last moments: time and distance.
     recent: Vec<(u32, i32, i32)>,
     fingers: Vec<Finger>,
@@ -252,6 +270,11 @@ impl Trackpad {
         }
         self.fingers.push(Finger { id, x, y, x0: x, y0: y, t, sx: x, sy: y, pace: 0.0 });
         self.most_fingers = self.most_fingers.max(self.fingers.len());
+        if self.fingers.len() == 3 && self.course != Course::Turned {
+            // Whatever two of them began does not count.
+            self.course = Course::Unclear;
+            self.gone = (0.0, 0.0);
+        }
         if self.fingers.len() > 1 && self.held && !self.selecting {
             self.held = false;
             out.push(Out::Up(Button::Left));
@@ -333,7 +356,8 @@ impl Trackpad {
                 let vertical = step(&mut self.rest.1);
                 (vertical != 0 || horizontal != 0).then_some(Out::Scroll { vertical, horizontal })
             }
-            // Three fingers, or the tail of a scroll after one finger lifted.
+            (3, 3) => self.three(dx / 3.0, dy / 3.0),
+            // The tail of a scroll after one finger lifted, or a whole hand.
             _ => None,
         }
     }
@@ -360,16 +384,67 @@ impl Trackpad {
         }
     }
 
+    /// Three fingers mean one thing per swipe.
+    fn three(&mut self, dx: f32, dy: f32) -> Option<Out> {
+        self.gone.0 += dx / self.scale;
+        self.gone.1 += dy / self.scale;
+        let (x, y) = self.gone;
+        if self.course == Course::Turned || x.hypot(y) < TURN {
+            return None;
+        }
+        self.course = Course::Turned;
+        Some(Out::Gesture(match () {
+            _ if x.abs() > y.abs() && x < 0.0 => Gesture::ThreeLeft,
+            _ if x.abs() > y.abs() => Gesture::ThreeRight,
+            _ if y < 0.0 => Gesture::ThreeUp,
+            _ => Gesture::ThreeDown,
+        }))
+    }
+
+    /// The corner a tap was in, if that has something of its own to do.
+    fn corner(&self, x: f32, y: f32) -> Option<Gesture> {
+        let (a, [left, right]) = (self.area, self.feel.corners);
+        let size = (CORNER * self.scale).min(a.w * 0.3).min(a.h * 0.4);
+        match () {
+            _ if y >= a.y + size => None,
+            _ if left && x < a.x + size => Some(Gesture::LeftCorner),
+            _ if right && x >= a.right() - size => Some(Gesture::RightCorner),
+            _ => None,
+        }
+    }
+
+    /// What fingers mean that lift without having moved, other than a click.
+    fn rested(&self, last: Finger, lasted: u32) -> Option<Gesture> {
+        if self.moved || self.held || self.selecting {
+            return None;
+        }
+        match self.most_fingers {
+            1 if lasted <= TAP_MS => self.corner(last.x0, last.y0),
+            2 if lasted <= TAP_MS => self.feel.tap_click.then_some(Gesture::TwoTap),
+            3 if lasted <= TAP_MS => self.feel.tap_click.then_some(Gesture::ThreeTap),
+            // A finger that stopped the scrolling may rest while someone reads.
+            _ if !(HOLD_MS..FORGOTTEN_MS).contains(&lasted) || self.carried != (0.0, 0.0) => None,
+            1 => Some(Gesture::Hold),
+            2 => Some(Gesture::TwoHold),
+            _ => None,
+        }
+    }
+
     pub fn up(&mut self, id: u32, t: u32) -> Vec<Out> {
         let before = self.fingers.len();
-        self.fingers.retain(|f| f.id != id);
+        let Some(at) = self.fingers.iter().position(|f| f.id == id) else { return Vec::new() };
+        let last = self.fingers.remove(at);
         if before == 2 && self.fingers.len() == 1 && self.most_fingers == 2 {
             self.let_roll(t);
         }
-        if self.fingers.len() == before || !self.fingers.is_empty() {
+        if !self.fingers.is_empty() {
             return Vec::new();
         }
-        let tapped = self.feel.tap_click && !self.moved && t.wrapping_sub(self.started) <= TAP_MS;
+        let lasted = t.wrapping_sub(self.started);
+        if let Some(gesture) = self.rested(last, lasted) {
+            return vec![Out::Gesture(gesture)];
+        }
+        let tapped = self.feel.tap_click && !self.moved && lasted <= TAP_MS;
         let mut out = self.take_back(t);
         if self.selecting && self.held {
             // Lifting after a slide keeps selecting; a tap finishes the selection.
@@ -389,7 +464,6 @@ impl Trackpad {
                 self.held = true;
                 vec![Out::Down(Button::Left)]
             }
-            (true, 2) => vec![Out::Down(Button::Right), Out::Up(Button::Right)],
             _ => self.let_go(),
         });
         out
@@ -820,12 +894,92 @@ mod tests {
     }
 
     #[test]
-    fn two_finger_tap_right_clicks() {
+    fn two_and_three_fingers_tap() {
         let mut p = pad();
         p.down(1, 0.0, 0.0, 1000);
         p.down(2, 50.0, 0.0, 1010);
         assert!(p.up(1, 1080).is_empty());
-        assert_eq!(p.up(2, 1090), [Out::Down(Right), Out::Up(Right)]);
+        assert_eq!(p.up(2, 1090), [Out::Gesture(Gesture::TwoTap)]);
+        for id in 1..=3 {
+            p.down(id, id as f32 * 60.0, 0.0, 2000 + id * 10);
+        }
+        assert_eq!([p.up(1, 2080), p.up(2, 2085), p.up(3, 2090)].concat(), [Out::Gesture(Gesture::ThreeTap)]);
+        let mut p = Trackpad::new(1.0, Feel { tap_click: false, ..Feel::default() });
+        p.down(1, 0.0, 0.0, 1000);
+        p.down(2, 50.0, 0.0, 1010);
+        assert_eq!([p.up(1, 1080), p.up(2, 1090)].concat(), []);
+    }
+
+    #[test]
+    fn resting_fingers_mean_something_only_if_they_never_move() {
+        let mut p = pad();
+        p.down(1, 50.0, 50.0, 1000);
+        p.motion(1, 53.0, 52.0, 1300);
+        assert_eq!(p.up(1, 1000 + HOLD_MS), [Out::Gesture(Gesture::Hold)]);
+        p.down(1, 50.0, 50.0, 3000);
+        assert_eq!(p.up(1, 3400), [], "neither a tap nor a hold");
+        p.down(1, 50.0, 50.0, 5000);
+        p.motion(1, 80.0, 50.0, 5900);
+        assert_eq!(p.up(1, 6200), [], "it only took a while to start");
+        p.down(1, 50.0, 50.0, 10_000);
+        assert_eq!(p.up(1, 60_000), [], "forgotten there");
+        p.down(1, 50.0, 50.0, 70_000);
+        p.down(2, 90.0, 50.0, 70_020);
+        assert_eq!([p.up(1, 70_600), p.up(2, 70_610)].concat(), [Out::Gesture(Gesture::TwoHold)]);
+        // The second half of a tap and drag that did not go anywhere.
+        p.down(1, 50.0, 50.0, 80_000);
+        p.up(1, 80_060);
+        p.down(1, 50.0, 50.0, 80_150);
+        assert_eq!(p.up(1, 80_900), [Out::Up(Left)]);
+        // Stopping what rolls, to read it.
+        flick(&mut p, 16.0, 90_000);
+        p.down(1, 0.0, 0.0, 90_400);
+        assert_eq!(p.up(1, 91_400), []);
+        p.set_selecting(true);
+        p.down(1, 0.0, 0.0, 95_000);
+        assert_eq!(p.up(1, 95_700), []);
+    }
+
+    #[test]
+    fn corners_click_until_they_get_something_to_do() {
+        let tap = |corners, x, y| {
+            let mut p = Trackpad::new(1.0, Feel { corners, ..Feel::default() });
+            p.area = Rect::new(1000.0, 60.0, 300.0, 250.0);
+            p.down(1, x, y, 1000);
+            p.up(1, 1050)[0]
+        };
+        let click = Out::Down(Left);
+        assert_eq!(tap([false; 2], 1005.0, 65.0), click);
+        assert_eq!(tap([true, false], 1005.0, 65.0), Out::Gesture(Gesture::LeftCorner));
+        assert_eq!(tap([true, false], 1295.0, 65.0), click);
+        assert_eq!(tap([false, true], 1295.0, 65.0), Out::Gesture(Gesture::RightCorner));
+        assert_eq!(tap([true; 2], 1150.0, 65.0), click, "between them");
+        assert_eq!(tap([true; 2], 1005.0, 130.0), click, "below them");
+    }
+
+    #[test]
+    fn three_fingers_do_one_thing_per_swipe() {
+        let swipe = |dx: f32, dy: f32| {
+            let mut p = pad();
+            let mut out = Vec::new();
+            for id in 1..=3 {
+                p.down(id, id as f32 * 60.0, 0.0, 1000 + id * 30);
+            }
+            for i in 1..=30 {
+                for id in 1..=3 {
+                    out.extend(p.motion(id, id as f32 * 60.0 + i as f32 * dx, i as f32 * dy, 1100 + i * 8));
+                }
+            }
+            for id in 1..=3 {
+                out.extend(p.up(id, 1400 + id));
+            }
+            out
+        };
+        assert_eq!(swipe(0.0, -9.0), [Out::Gesture(Gesture::ThreeUp)]);
+        assert_eq!(swipe(1.0, 9.0), [Out::Gesture(Gesture::ThreeDown)]);
+        assert_eq!(swipe(-9.0, 2.0), [Out::Gesture(Gesture::ThreeLeft)]);
+        assert_eq!(swipe(9.0, 0.0), [Out::Gesture(Gesture::ThreeRight)]);
+        assert_eq!(swipe(0.0, 0.9), [], "a short slip is nothing");
     }
 
     #[test]

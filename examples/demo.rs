@@ -9,7 +9,7 @@ use bramble::mods::Mods;
 use bramble::motion::{Fx, Motion};
 use bramble::render::{ClipView, Live, Look, Painter, Strip};
 use bramble::settings::{Item, Settings};
-use bramble::theme::{ACCENTS, Theme, ThemeId};
+use bramble::theme::{ACCENTS, Style, Theme, ThemeId};
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -18,6 +18,9 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::core::{Result, w};
 use windows_numerics::Vector2;
+
+#[path = "shared/hills.rs"]
+mod hills;
 
 const W: usize = 960;
 const H: usize = 600;
@@ -363,6 +366,7 @@ impl Stage {
             caps: false,
             select: false,
             clips: self.page.is_some(),
+            commands: false,
             contacts: &self.contacts,
             pad_left: false,
             pad_right: false,
@@ -393,7 +397,10 @@ impl Stage {
             let r = Rect::new(self.at.0, self.at.1, self.l.width, self.l.height);
             if self.painter.theme.style.glassy() {
                 self.fill(r, 0.0, DESK, 1.0)?;
-                self.backdrop(r)?;
+                match self.painter.theme.style {
+                    Style::Clear => hills::hills(&self.rt, self.painter.factory(), r)?,
+                    _ => self.backdrop(r)?,
+                }
             }
             let brush = self.rt.CreateBitmapBrush(&keys.GetBitmap()?, None, None)?;
             brush.SetTransform(&windows_numerics::Matrix3x2::translation(r.x, r.y));

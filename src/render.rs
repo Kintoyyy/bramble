@@ -59,6 +59,8 @@ pub struct Live<'a> {
     pub select: bool,
     /// The clipboard is open beside the keys.
     pub clips: bool,
+    /// The command keys are open.
+    pub commands: bool,
     pub contacts: &'a [(f32, f32)],
     pub pad_left: bool,
     pub pad_right: bool,
@@ -759,6 +761,7 @@ impl Painter {
             Action::Control(Control::Trackpad) => lit(l.pad.is_some()),
             Action::Control(Control::Navigate) => lit(l.nav),
             Action::Control(Control::Clipboard) => lit(live.clips),
+            Action::Control(Control::Commands) => lit(live.commands),
             _ => Light::None,
         }
     }
@@ -792,7 +795,7 @@ impl Painter {
                 }
                 None => rt.Clear(Some(&color(hex, a))),
             }
-            if self.theme.style != Style::Flat && !self.theme.sculpted() {
+            if self.theme.style == Style::Frosted || (self.theme.style == Style::Clear && a > 0.0) {
                 // Light catching the top edge of the glass.
                 let edge = Rect { h: 1.0, ..all };
                 rt.FillRectangle(&rectf(edge), &self.solid(rt, 0xFFFFFF, 0.28)?);

@@ -1,9 +1,12 @@
 //! Renders the keyboard to PNG files without opening a window.
 //! Usage: cargo run --example snapshot -- <output folder>
 
+use bramble::apps::Group;
 use bramble::clips::{Body, ClipPage, Clips, Picture, Pixels};
+use bramble::commands::{CommandPage, Draft, Field, Saved};
 use bramble::editor::{Editor, Part};
 use bramble::bar::{Bar, BarPage, BarTarget};
+use bramble::gestures::{Gesture, GesturePage};
 use bramble::hold::{Popup, others};
 use bramble::layout::{Playing, TOOLS, WheelPart, Layout, Mode, Rect, window_size};
 use bramble::mods::Mods;
@@ -11,7 +14,7 @@ use bramble::motion::{Fx, Motion};
 use bramble::panel::Panel;
 use bramble::render::{ClipView, Live, Look, Painter, Strip};
 use bramble::settings::{Item, Settings, Tab};
-use bramble::theme::{ACCENTS, OwnTheme, Theme, ThemeId};
+use bramble::theme::{ACCENTS, OwnTheme, Style, Theme, ThemeId};
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -20,9 +23,12 @@ use windows::Win32::System::Com::*;
 use windows::core::{HSTRING, Interface, Result};
 use windows_numerics::Vector2;
 
+#[path = "shared/hills.rs"]
+mod hills;
+
 const SCALE: f32 = 1.25;
 
-/// A soft stand-in for blurred wallpaper, so the Glass theme has something behind it.
+/// A soft stand-in for blurred wallpaper, so frosted themes have something behind them.
 fn backdrop(rt: &ID2D1RenderTarget, w: f32, h: f32) -> Result<()> {
     let c = |r, g, b, a| D2D1_COLOR_F { r, g, b, a };
     unsafe {
@@ -93,8 +99,13 @@ fn save(painter: &Painter, path: &str, (w, h): (i32, i32), page: Page) -> Result
         window.EndDraw(None, None)?;
         let picture = layer()?;
         picture.BeginDraw();
-        if painter.theme.style.glassy() {
-            backdrop(&picture, w as f32, h as f32)?;
+        // "bare" as the third argument leaves out what is behind, to put it over something else.
+        if painter.theme.style.glassy() && std::env::args().nth(3).is_none_or(|a| a != "bare") {
+            let all = Rect::new(0.0, 0.0, w as f32, h as f32);
+            match painter.theme.style {
+                Style::Clear => hills::hills(&picture, painter.factory(), all)?,
+                _ => backdrop(&picture, all.w, all.h)?,
+            }
         }
         picture.DrawBitmap(&window.GetBitmap()?, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
         picture.EndDraw(None, None)?;
@@ -159,7 +170,7 @@ fn main() -> Result<()> {
     let still = Fx::new(Motion::Off);
     let idle = Mods::default();
     fn calm<'a>(fx: &'a Fx, mods: &'a Mods) -> Live<'a> {
-        Live { fx, mods, caps: false, select: false, clips: false, contacts: &[], pad_left: false, pad_right: false, strip: None, popup: None, wheel: None, caption: None }
+        Live { fx, mods, caps: false, select: false, clips: false, commands: false, contacts: &[], pad_left: false, pad_right: false, strip: None, popup: None, wheel: None, caption: None }
     }
     let mut clips = Clips::default();
     let log = "Dec 30 09:14:02 web-1 nginx[812]: 10.0.0.7 - GET /health 200 0.002s\n".repeat(3000);
@@ -255,16 +266,33 @@ fn main() -> Result<()> {
             save(&painter, &format!("{out}\\{name}-small-{}.png", tab.title().to_lowercase()), (850, 650), Page::Other(&draw))?;
         }
         let mut bar = Bar::default();
-        page("bar", &|rt| painter.paint_bar_page(rt, &BarPage::new(&bar, w, h, SCALE), None, None))?;
+        page("bar", &|rt| painter.paint_bar_page(rt, &BarPage::new(Group::Other, &bar, w, h, SCALE), None, None))?;
+        page("bar-terminal", &|rt| painter.paint_bar_page(rt, &BarPage::new(Group::Terminal, &Group::Terminal.bar(), w, h, SCALE), None, None))?;
+        for (file, group, mode) in [
+            ("terminal", Group::Terminal, Mode::Full),
+            ("terminal-split", Group::Terminal, Mode::Split),
+            ("terminal-mini", Group::Terminal, Mode::Mini),
+            ("browser", Group::Browser, Mode::Full),
+        ] {
+            keys(file, Settings { mode, ..base.clone() }.suited(group), portrait, false)?;
+        }
         let save_tool = TOOLS.iter().position(|t| t.0 == "save").unwrap() as u8;
         bar.put(save_tool, false, 3);
-        let mut moving = BarPage::new(&bar, w, h, SCALE);
+        let mut moving = BarPage::new(Group::Other, &bar, w, h, SCALE);
         let (_, r) = moving.left[3];
         moving.lifted = Some((save_tool, r.center().0 + 12.0, r.center().1 + 10.0));
         page("bar-drag", &|rt| painter.paint_bar_page(rt, &moving, None, None))?;
-        let small = BarPage::new(&bar, 850.0, 650.0, SCALE);
+        let small = BarPage::new(Group::Other, &bar, 850.0, 650.0, SCALE);
         let draw = |rt: &ID2D1RenderTarget| painter.paint_bar_page(rt, &small, Some(BarTarget::Tool(0)), Some("The bar is full. Remove a button first."));
         save(&painter, &format!("{out}\\{name}-small-bar.png"), (850, 650), Page::Other(&draw))?;
+
+        page("gestures", &|rt| painter.paint_gestures(rt, &GesturePage::new(None, w, h, SCALE), &base, None))?;
+        page("gestures-choices", &|rt| painter.paint_gestures(rt, &GesturePage::new(Some(Gesture::Hold), w, h, SCALE), &base, None))?;
+        for (file, picking) in [("small-gestures", None), ("small-gestures-choices", Some(Gesture::ThreeUp))] {
+            let p = GesturePage::new(picking, 850.0, 650.0, SCALE);
+            let draw = |rt: &ID2D1RenderTarget| painter.paint_gestures(rt, &p, &base, None);
+            save(&painter, &format!("{out}\\{name}-{file}.png"), (850, 650), Page::Other(&draw))?;
+        }
 
         let show = |p: &ClipPage, rt: &ID2D1RenderTarget| {
             painter.paint_clips(rt, &ClipView { page: p, clips: &clips, pressed: None, large: None, typing: false, on: true })
@@ -295,6 +323,41 @@ fn main() -> Result<()> {
             p.scroll.at = if open == 1 { p.scroll.max * 0.3 } else { 0.0 };
             let live = Live { clips: true, ..calm(&still, &idle) };
             save(&painter, &format!("{out}\\{name}-{file}.png"), size, Page::Beside(&l, live, &|rt| show(&p, rt)))?;
+        }
+        let list = [
+            ("Logs", "docker compose logs -f --tail 100\n"),
+            ("Web server", "ssh admin@web-1.example.com\n"),
+            ("Update", "sudo apt update && sudo apt upgrade\n"),
+            ("Disk space", "df -h\n"),
+            ("Deploy", "cd /srv/shop\ngit pull\ndocker compose up -d\n"),
+            ("Restart", "sudo systemctl restart "),
+            ("Ports", "ss -tulpn\n"),
+        ]
+        .map(|(name, text)| Saved { name: name.into(), text: text.into() });
+        for (file, mode, screen, place, draft) in [
+            ("commands", Mode::Full, portrait, 0, 0),
+            ("commands-new", Mode::Full, portrait, 0, 1),
+            ("commands-empty", Mode::Full, portrait, 0, 2),
+            ("commands-landscape", Mode::Full, landscape, 0, 1),
+            ("commands-below", Mode::Full, portrait, 2, 0),
+            ("commands-mini", Mode::Mini, portrait, 0, 0),
+            ("commands-mini-new", Mode::Mini, portrait, 0, 1),
+            ("commands-split", Mode::Split, portrait, 0, 0),
+            ("commands-split-new", Mode::Split, portrait, 0, 1),
+        ] {
+            let s = Settings { mode, clips: true, ..base.clone() }.with(Item::Place, place);
+            let size = window_size(&s, screen.0, screen.1, SCALE);
+            let l = Layout::new(&s, false, size.0 as f32, size.1 as f32, 1600.0, SCALE);
+            let list = if draft == 2 { &[][..] } else { &list[..] };
+            let mut p = CommandPage::new(list, l.side.unwrap(), SCALE);
+            if draft == 1 {
+                let mut d = Draft::of(0, &list[0]);
+                d.go_to(Field::Text);
+                p.draft = Some(d);
+                p.fit(list, l.side.unwrap(), SCALE);
+            }
+            let live = Live { commands: true, ..calm(&still, &idle) };
+            save(&painter, &format!("{out}\\{name}-{file}.png"), size, Page::Beside(&l, live, &|rt| painter.paint_commands(rt, &p, list, None, None)))?;
         }
         let mut e = Editor::new(own[0].name.clone(), painter.theme.recipe(), true, w, h, SCALE);
         e.choose(Part::Key);

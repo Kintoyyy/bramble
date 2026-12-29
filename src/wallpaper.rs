@@ -1,4 +1,4 @@
-//! A small, blurred copy of the desktop wallpaper, for the Glass theme.
+//! A small, blurred copy of the desktop wallpaper, for frosted themes.
 //!
 //! A docked keyboard only ever has the wallpaper behind it, so drawing that blurred looks the
 //! same as real frosted glass, and works with "Transparency effects" turned off in Windows.

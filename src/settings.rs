@@ -3,10 +3,12 @@
 //! line in `SPECS`.
 
 use crate::aim::Aim;
+use crate::apps::Group;
 use crate::bar::Bar;
+use crate::gestures::{Does, Gesture, Gestures};
 use crate::layout::{Mode, Playing};
 use crate::motion::Motion;
-use crate::theme::{ACCENTS, OwnTheme, Theme, ThemeId};
+use crate::theme::{ACCENTS, Behind, OwnTheme, Theme, ThemeId};
 use crate::trackpad::{Feel, Swipe};
 use std::path::PathBuf;
 
@@ -18,13 +20,14 @@ pub enum Tab {
     Typing,
     Trackpad,
     Clipboard,
+    Apps,
     General,
     About,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] =
-        [Tab::Themes, Tab::Look, Tab::Keys, Tab::Typing, Tab::Trackpad, Tab::Clipboard, Tab::General, Tab::About];
+    pub const ALL: [Tab; 9] =
+        [Tab::Themes, Tab::Look, Tab::Keys, Tab::Typing, Tab::Trackpad, Tab::Clipboard, Tab::Apps, Tab::General, Tab::About];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -34,6 +37,7 @@ impl Tab {
             Tab::Typing => "Typing",
             Tab::Trackpad => "Trackpad",
             Tab::Clipboard => "Clipboard",
+            Tab::Apps => "Apps",
             Tab::General => "General",
             Tab::About => "About",
         }
@@ -43,6 +47,7 @@ impl Tab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Theme,
+    Behind,
     Accent,
     Labels,
     LetterSize,
@@ -78,6 +83,15 @@ pub enum Item {
     ClipImages,
     ClipCount,
     ClipClose,
+    TerminalRow,
+    TerminalPad,
+    TerminalBar,
+    RemoteRow,
+    RemotePad,
+    RemoteBar,
+    BrowserRow,
+    BrowserPad,
+    BrowserBar,
     Autostart,
     Replace,
     AutoShow,
@@ -111,9 +125,13 @@ const fn range(item: Item, tab: Tab, key: &'static str, title: &'static str, (mi
 }
 
 const OFF_ON: &[&str] = &["Off", "On"];
+/// For some programs only.
+const USUAL: &[&str] = &["As usual", "Off", "On"];
+const WHICH_BAR: &[&str] = &["As usual", "Its own"];
 
-pub const SPECS: [Spec; 41] = [
+pub const SPECS: [Spec; 51] = [
     spec(Item::Theme, Tab::Themes, "theme", "Theme", &ThemeId::NAMES, 0),
+    spec(Item::Behind, Tab::Themes, "glass_background", "Glass and Clear background", &["None", "Blurred", "Tinted"], 0),
     spec(Item::Accent, Tab::Look, "accent", "Accent color", &["Blue", "Teal", "Green", "Purple", "Pink", "Orange"], 0),
     spec(Item::Labels, Tab::Look, "labels", "Letters on keys", &["Automatic", "Capitals"], 0),
     range(Item::LetterSize, Tab::Look, "letter_size", "Letter size", (70, 140, 5), "%", 100),
@@ -149,6 +167,15 @@ pub const SPECS: [Spec; 41] = [
     spec(Item::ClipImages, Tab::Clipboard, "clipboard_pictures", "Pictures too", OFF_ON, 1),
     range(Item::ClipCount, Tab::Clipboard, "clipboard_size", "How many to keep", (10, 200, 10), "", 50),
     spec(Item::ClipClose, Tab::Clipboard, "clipboard_close", "Close after pasting", OFF_ON, 1),
+    spec(Item::TerminalRow, Tab::Apps, "terminal_function_row", "Terminals: F1 to F12", USUAL, 2),
+    spec(Item::TerminalPad, Tab::Apps, "terminal_trackpad", "Terminals: trackpad", USUAL, 0),
+    spec(Item::TerminalBar, Tab::Apps, "terminal_bar", "Terminals: action bar", WHICH_BAR, 1),
+    spec(Item::RemoteRow, Tab::Apps, "remote_function_row", "Remote: F1 to F12", USUAL, 0),
+    spec(Item::RemotePad, Tab::Apps, "remote_trackpad", "Remote: trackpad", USUAL, 2),
+    spec(Item::RemoteBar, Tab::Apps, "remote_bar", "Remote: action bar", WHICH_BAR, 1),
+    spec(Item::BrowserRow, Tab::Apps, "browser_function_row", "Browsers: F1 to F12", USUAL, 0),
+    spec(Item::BrowserPad, Tab::Apps, "browser_trackpad", "Browsers: trackpad", USUAL, 2),
+    spec(Item::BrowserBar, Tab::Apps, "browser_bar", "Browsers: action bar", WHICH_BAR, 1),
     spec(Item::Autostart, Tab::General, "start_with_windows", "Start with Windows", OFF_ON, 1),
     spec(Item::Replace, Tab::General, "replace_windows_keyboard", "Replace Windows keyboard", OFF_ON, 1),
     spec(Item::AutoShow, Tab::General, "open_on_tap", "Open when I tap a text box", OFF_ON, 1),
@@ -266,9 +293,13 @@ pub struct Settings {
     pub theme_accent: bool,
     /// The buttons on the action bar.
     pub bar: Bar,
+    /// The same for the programs of `Group::SPECIAL`, if they have one of their own.
+    pub bars: [Bar; 3],
+    /// What the shortcuts on the trackpad do.
+    pub gestures: Gestures,
     /// Only for the moment and never saved: whether the bar has buttons for media.
     pub media: Playing,
-    /// The same: the clipboard is open where the trackpad is.
+    /// The same: the clipboard or the command keys are open where the trackpad is.
     pub clips: bool,
     /// Top-left corner of the mini keyboard on screen, in pixels.
     pub mini_at: Option<(i32, i32)>,
@@ -288,6 +319,8 @@ impl Default for Settings {
             own_theme: None,
             theme_accent: true,
             bar: Bar::default(),
+            bars: Group::SPECIAL.map(Group::bar),
+            gestures: Gestures::default(),
             media: Playing::Nothing,
             clips: false,
             mini_at: None,
@@ -322,6 +355,38 @@ impl Settings {
         self.value(item) != 0
     }
 
+    /// The action bar for these programs, whether it is in use or not.
+    pub fn bar_of(&self, group: Group) -> &Bar {
+        Group::SPECIAL.iter().position(|g| *g == group).map_or(&self.bar, |i| &self.bars[i])
+    }
+
+    pub fn bar_mut(&mut self, group: Group) -> &mut Bar {
+        match Group::SPECIAL.iter().position(|g| *g == group) {
+            Some(i) => &mut self.bars[i],
+            None => &mut self.bar,
+        }
+    }
+
+    /// Whether the trackpad is on in these programs, if they have a say in it.
+    pub fn pad_for(&self, group: Group) -> Option<bool> {
+        let [_, pad, _] = group.items()?;
+        self.on(pad).then(|| self.value(pad) == 2)
+    }
+
+    /// The settings as they are in these programs.
+    pub fn suited(&self, group: Group) -> Settings {
+        let mut s = self.clone();
+        let Some([row, _, bar]) = group.items() else { return s };
+        if self.on(row) {
+            s.set(Item::FunctionRow, (self.value(row) == 2) as i32);
+        }
+        if self.on(bar) {
+            s.bar = self.bar_of(group).clone();
+        }
+        let pad = self.pad_for(group).unwrap_or(self.on(Item::Trackpad));
+        s.with(Item::Trackpad, pad as i32)
+    }
+
     fn part(&self, item: Item) -> f32 {
         self.value(item) as f32 / 100.0
     }
@@ -331,8 +396,13 @@ impl Settings {
         let mine = self.own_theme.as_ref().and_then(|name| own.iter().find(|t| t.name == *name));
         match mine {
             Some(t) => Theme::of(&t.recipe),
-            None => Theme::new(self.theme_id(), self.accent(self.theme_id())),
+            None => self.built_in(self.theme_id()),
         }
+    }
+
+    /// A built-in theme as it looks with these settings.
+    pub fn built_in(&self, id: ThemeId) -> Theme {
+        Theme::new(id, self.accent(id)).backed(id, Behind::ALL[self.get(Item::Behind)])
     }
 
     /// The accent a built-in theme has, or would have if it were chosen.
@@ -402,6 +472,7 @@ impl Settings {
             momentum: self.part(Item::Momentum),
             scroll_reversed: self.on(Item::ScrollDirection),
             swipe: [Swipe::Scroll, Swipe::LeftIsBack, Swipe::RightIsBack][self.get(Item::Swipe)],
+            corners: self.gestures.corners(),
         }
     }
 
@@ -435,6 +506,11 @@ impl Settings {
     /// Pinned clips; nothing else from the clipboard is ever written to disk.
     pub fn clips_folder() -> Option<PathBuf> {
         Some(Self::folder()?.join("clips"))
+    }
+
+    /// The commands behind the command keys.
+    pub fn commands_file() -> Option<PathBuf> {
+        Some(Self::folder()?.join("commands.txt"))
     }
 
     fn path() -> Option<PathBuf> {
@@ -482,8 +558,20 @@ impl Settings {
                 }
                 "own_theme" => s.own_theme = Some(value.to_string()),
                 "accent_from_theme" => s.theme_accent = value != "no",
-                "bar_left" => s.bar.left = Bar::read(value),
-                "bar_right" => s.bar.right = Bar::read(value),
+                _ if key.starts_with("bar_") => {
+                    for g in Group::ALL {
+                        match key.strip_suffix(g.suffix()) {
+                            Some("bar_left") => s.bar_mut(g).left = Bar::read(value),
+                            Some("bar_right") => s.bar_mut(g).right = Bar::read(value),
+                            _ => {}
+                        }
+                    }
+                }
+                _ if key.starts_with("gesture_") => {
+                    if let (Some(g), Some(does)) = (Gesture::ALL.into_iter().find(|g| g.key() == key), Does::read(value)) {
+                        s.gestures.set(g, does);
+                    }
+                }
                 _ => {
                     if let Some(spec) = SPECS.iter().find(|x| x.key == key)
                         && let Some(v) = spec.read(value)
@@ -493,7 +581,9 @@ impl Settings {
                 }
             }
         }
-        s.bar.mend();
+        for g in Group::ALL {
+            s.bar_mut(g).mend();
+        }
         s
     }
 
@@ -517,8 +607,12 @@ impl Settings {
         if !self.theme_accent {
             out += "accent_from_theme=no\n";
         }
-        if self.bar != Bar::default() {
-            out += &format!("bar_left={}\nbar_right={}\n", Bar::write(&self.bar.left), Bar::write(&self.bar.right));
+        for g in Group::ALL.into_iter().filter(|g| *self.bar_of(*g) != g.bar()) {
+            let (bar, name) = (self.bar_of(g), g.suffix());
+            out += &format!("bar_left{name}={}\nbar_right{name}={}\n", Bar::write(&bar.left), Bar::write(&bar.right));
+        }
+        for (gesture, does) in self.gestures.changed() {
+            out += &format!("{}={}\n", gesture.key(), does.write());
         }
         for (key, value) in [("mini_at", self.mini_at), ("mini_size", self.mini_size)] {
             if let Some((a, b)) = value {
@@ -556,6 +650,10 @@ mod tests {
         let mut s = Settings { mode: Mode::Mini, mini_at: Some((-5, 300)), mini_size: Some((500, 280)), ..Default::default() };
         s.own_theme = Some("My Glass 2".into());
         s.bar.put(3, true, 0);
+        s.bar_mut(Group::Remote).take(5);
+        s.bar_mut(Group::Browser).put(7, false, 0);
+        s.gestures.set(Gesture::Hold, Does::Nothing);
+        s.gestures.set(Gesture::LeftCorner, Does::Tool(3));
         s.theme_accent = false;
         s.aim.hands = [(0.125, -0.05), (0.25, 0.0)];
         s.aim.letters[25] = (-0.1, 0.05);
@@ -592,6 +690,33 @@ mod tests {
         assert_eq!((s.feel().speed, s.feel().accelerate, s.feel().scroll), (1.0, 0.0, 1.7));
         assert_eq!((s.repeat_delay_ms(), s.caution(), s.on(Item::Trackpad)), (650, 1.0, false));
         assert!(!Settings::parse("fix_typos=off").on(Item::Correct));
+    }
+
+    #[test]
+    fn glass_can_be_blurred_or_tinted() {
+        let glass = |text: &str| Settings::parse(&format!("theme=glass\n{text}")).theme(&[]).background.1;
+        assert_eq!((glass(""), glass("glass_background=blurred")), (0.0, 0.0));
+        assert!(glass("glass_background=tinted") > 0.3);
+        // A theme of one's own says itself what is behind it.
+        let own = [OwnTheme { name: "My Glass".into(), recipe: Theme::new(ThemeId::Glass, ACCENTS[0]).recipe() }];
+        let s = Settings { own_theme: Some("My Glass".into()), ..Settings::default() }.with(Item::Behind, 2);
+        assert_eq!(s.theme(&own).background.1, 0.0);
+    }
+
+    #[test]
+    fn programs_can_have_a_setup_of_their_own() {
+        let s = Settings::default().with(Item::Trackpad, 0);
+        assert_eq!(s.suited(Group::Other), s);
+        let terminal = s.suited(Group::Terminal);
+        assert!(terminal.on(Item::FunctionRow) && !terminal.on(Item::Trackpad));
+        assert_eq!(terminal.bar, Group::Terminal.bar());
+        let browser = s.suited(Group::Browser);
+        assert!(!browser.on(Item::FunctionRow) && browser.on(Item::Trackpad));
+        assert_eq!((s.pad_for(Group::Terminal), s.pad_for(Group::Browser), s.pad_for(Group::Other)), (None, Some(true), None));
+        let mut usual = s.with(Item::FunctionRow, 1).with(Item::TerminalBar, 0).with(Item::TerminalRow, 1);
+        usual.bar.put(20, true, 0);
+        let terminal = usual.suited(Group::Terminal);
+        assert_eq!((terminal.on(Item::FunctionRow), &terminal.bar), (false, &usual.bar));
     }
 
     #[test]

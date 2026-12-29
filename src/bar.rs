@@ -2,6 +2,7 @@
 //!
 //! Tools are known by their place in `layout::TOOLS`; the settings file uses their names.
 
+use crate::apps::Group;
 use crate::layout::{Rect, TOOLS};
 use crate::scroll::Scroll;
 
@@ -10,6 +11,8 @@ pub const MOST: usize = 24;
 /// How many of `TOOLS` are on the left to begin with, and where those on the right end.
 const LEFT: u8 = 12;
 const RIGHT: u8 = 19;
+/// Height of a button on the page, with its name.
+const TILE_H: f32 = 66.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
@@ -83,11 +86,26 @@ impl Bar {
     }
 }
 
+/// Tiles from the left, as many rows as it takes, each about `tile` wide. Also returns how high
+/// all of that is.
+pub fn grid(count: usize, body: Rect, y: f32, tile: f32, scale: f32) -> (Vec<Rect>, f32) {
+    let px = |d: f32| (d * scale).round();
+    let columns = ((body.w / px(tile)) as usize).max(1);
+    let each = (body.w / columns as f32).min(px(tile + 8.0)).floor();
+    let cells = (0..count).map(|i| {
+        let (column, row) = ((i % columns) as f32, (i / columns) as f32);
+        Rect::new(body.x + each * column, y + px(TILE_H) * row, each, px(TILE_H))
+    });
+    (cells.collect(), px(TILE_H) * count.div_ceil(columns).max(1) as f32)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarTarget {
     Done,
     Reset,
     Tool(u8),
+    /// Shows the bar for these programs.
+    Group(Group),
 }
 
 /// Everything below the header is where it is before scrolling.
@@ -100,6 +118,9 @@ pub struct BarPage {
     pub done: Rect,
     pub body: Rect,
     pub scroll: Scroll,
+    /// Whose bar this is.
+    pub group: Group,
+    pub groups: Vec<(Group, Rect)>,
     pub headings: Vec<(&'static str, Rect)>,
     pub cards: Vec<Rect>,
     /// Where a button can be dropped to be on the left or on the right.
@@ -112,7 +133,7 @@ pub struct BarPage {
 }
 
 impl BarPage {
-    pub fn new(bar: &Bar, w: f32, h: f32, scale: f32) -> Self {
+    pub fn new(group: Group, bar: &Bar, w: f32, h: f32, scale: f32) -> Self {
         let px = |d: f32| (d * scale).round();
         let (side, head) = (px(12.0), px(56.0));
         let done = Rect::new(w - side - px(104.0), px(6.0), px(104.0), head - px(12.0));
@@ -120,7 +141,7 @@ impl BarPage {
         let title = Rect::new(side + px(6.0), px(6.0), px(120.0), head - px(12.0));
         let hint = Rect { x: title.right(), w: (reset.x - title.right()).max(0.0), ..title };
         let body = Rect::new(side, head, w - 2.0 * side, h - head - px(8.0));
-        let (tile_h, gap, label) = (px(66.0), px(10.0), px(26.0));
+        let (tile_h, gap, label) = (px(TILE_H), px(10.0), px(26.0));
         let mut p = Self {
             scale,
             title,
@@ -129,6 +150,8 @@ impl BarPage {
             done,
             body,
             scroll: Scroll::default(),
+            group,
+            groups: Vec::new(),
             headings: Vec::new(),
             cards: Vec::new(),
             zones: [body; 2],
@@ -137,17 +160,15 @@ impl BarPage {
             others: Vec::new(),
             lifted: None,
         };
-        // Tiles from the left, as many rows as it takes. Returns how high that is.
-        let grid = |tools: &[u8], to: &mut Vec<(u8, Rect)>, y: f32, tile: f32| {
-            let columns = ((body.w / tile) as usize).max(1);
-            let each = (body.w / columns as f32).min(px(76.0)).floor();
-            to.extend(tools.iter().enumerate().map(|(i, t)| {
-                let (column, row) = ((i % columns) as f32, (i / columns) as f32);
-                (*t, Rect::new(body.x + each * column, y + tile_h * row, each, tile_h))
-            }));
-            tile_h * tools.len().div_ceil(columns).max(1) as f32
+        let fill = |tools: &[u8], to: &mut Vec<(u8, Rect)>, y: f32| {
+            let (cells, high) = grid(tools.len(), body, y, 68.0, scale);
+            to.extend(tools.iter().copied().zip(cells));
+            high
         };
-        let mut y = body.y;
+        let chip = px(118.0).min(body.w / Group::ALL.len() as f32);
+        let chips = Group::ALL.iter().enumerate().map(|(i, g)| (*g, Rect::new(body.x + chip * i as f32, body.y, chip - px(8.0), px(48.0))));
+        p.groups = chips.collect();
+        let mut y = body.y + px(48.0);
         let n = (bar.left.len() + bar.right.len()) as f32;
         let each = (body.w / (n + 0.6)).min(px(64.0)).floor();
         if each >= px(50.0) {
@@ -167,7 +188,7 @@ impl BarPage {
                 p.headings.push((name, Rect::new(body.x, y, body.w, label)));
                 y += label;
                 let to = if i == 0 { &mut p.left } else { &mut p.right };
-                let card = Rect::new(body.x, y, body.w, grid(tools, to, y, px(62.0)));
+                let card = Rect::new(body.x, y, body.w, fill(tools, to, y));
                 p.zones[i] = card;
                 p.cards.push(card);
                 y += card.h + gap;
@@ -175,7 +196,7 @@ impl BarPage {
         }
         p.headings.push(("More buttons", Rect::new(body.x, y, body.w, label)));
         y += label;
-        y += grid(&bar.others(), &mut p.others, y, px(68.0));
+        y += fill(&bar.others(), &mut p.others, y);
         p.scroll.limit(y - body.bottom());
         p
     }
@@ -183,7 +204,7 @@ impl BarPage {
     /// Lays it out again, keeping what the finger is doing.
     pub fn fit(&mut self, bar: &Bar, w: f32, h: f32, scale: f32) {
         let (at, lifted) = (self.scroll.clone(), self.lifted);
-        *self = Self::new(bar, w, h, scale);
+        *self = Self::new(self.group, bar, w, h, scale);
         let max = self.scroll.max;
         self.scroll = at;
         self.scroll.limit(max);
@@ -205,7 +226,8 @@ impl BarPage {
             return None;
         }
         let y = y + self.scroll.at.round();
-        self.tiles().find(|(_, r)| r.contains(x, y)).map(|(t, _)| BarTarget::Tool(*t))
+        let tile = self.tiles().find(|(_, r)| r.contains(x, y)).map(|(t, _)| BarTarget::Tool(*t));
+        tile.or_else(|| self.groups.iter().find(|(_, r)| r.contains(x, y)).map(|(g, _)| BarTarget::Group(*g)))
     }
 
     /// Where on the bar a button goes when it is dropped here: whether on the right, and before
@@ -277,7 +299,11 @@ mod tests {
         }
         for bar in [Bar::default(), long, Bar { left: vec![], right: Bar::read("settings,hide") }] {
             for (w, h) in [(1600.0, 510.0), (2560.0, 508.0), (850.0, 650.0), (1600.0, 380.0)] {
-                let mut p = BarPage::new(&bar, w, h, 1.25);
+                let mut p = BarPage::new(Group::Other, &bar, w, h, 1.25);
+                for (g, r) in p.groups.clone() {
+                    assert!(r.w / 10.8 >= 10.0 && r.h / 10.8 >= 5.0);
+                    assert_eq!(p.hit(r.center().0, r.center().1), Some(BarTarget::Group(g)));
+                }
                 assert_eq!(p.tiles().count(), TOOLS.len());
                 let tiles: Vec<_> = p.tiles().copied().collect();
                 for (t, r) in tiles {

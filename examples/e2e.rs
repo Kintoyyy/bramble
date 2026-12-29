@@ -1,10 +1,14 @@
 //! Drives a running Bramble with injected touches and checks what arrives in a test window.
 //! Usage: cargo run --example e2e -- <bramble.exe> <folder for pictures>
+//! "new" as a third argument checks only what came last.
 //! It types only while its own window has focus, and stops otherwise.
 
+use bramble::apps::Group;
 use bramble::bar::{Bar, BarPage, BarTarget};
 use bramble::clips::{Body, Card, ClipPage, ClipTarget, Clips};
+use bramble::commands::{CommandPage, CommandTarget, Draft, Saved};
 use bramble::editor::{EditTarget, Editor, Knob};
+use bramble::gestures::{Does, Gesture, GesturePage};
 use bramble::hold::{Popup, others};
 use bramble::layout::{Action, Control, Layout, Mode, Playing, Rect, TOOLS, Zone, vk};
 use bramble::panel::{Button, Panel, PanelTarget};
@@ -28,6 +32,7 @@ static CLICKS: AtomicI32 = AtomicI32::new(0);
 static MENUS: AtomicI32 = AtomicI32::new(0);
 static WHEEL: AtomicI32 = AtomicI32::new(0);
 static SIDE: AtomicI32 = AtomicI32::new(0);
+static MIDDLE: AtomicI32 = AtomicI32::new(0);
 /// What the player was asked to do: 1 is pause, 100 is play, 10000 is next.
 static PLAYER: AtomicI32 = AtomicI32::new(0);
 static FAILED: AtomicI32 = AtomicI32::new(0);
@@ -36,6 +41,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     match msg {
         WM_COMMAND if wp.0 == 7 => _ = CLICKS.fetch_add(1, Relaxed),
         WM_CONTEXTMENU => _ = MENUS.fetch_add(1, Relaxed),
+        WM_MBUTTONUP => _ = MIDDLE.fetch_add(1, Relaxed),
         // 1 is back, 2 is forward.
         WM_XBUTTONUP => _ = SIDE.fetch_add(if wp.0 >> 16 == 1 { 1 } else { 100 }, Relaxed),
         WM_MOUSEWHEEL => _ = WHEEL.fetch_add((wp.0 >> 16) as i16 as i32, Relaxed),
@@ -168,6 +174,16 @@ impl Rig {
         let short = unsafe { GetSystemMetrics(SM_CXSCREEN).min(GetSystemMetrics(SM_CYSCREEN)) } as f32;
         self.layout = Layout::new(&s, self.nav, w, h, short, scale);
         self.side = Layout::new(&Settings { clips: true, ..s }, self.nav, w, h, short, scale).side.unwrap();
+    }
+    /// The same in Full mode, as it is for these programs, with the trackpad switched by hand or
+    /// something open in its place.
+    fn suit(&mut self, group: Group, pad: Option<bool>, beside: bool) {
+        self.sync(Mode::Full, group == Group::Other);
+        let s = Settings::default().with(Item::Trackpad, (group == Group::Other) as i32).suited(group);
+        let on = pad.unwrap_or(s.on(Item::Trackpad));
+        let s = Settings { clips: beside, ..s }.with(Item::Trackpad, on as i32);
+        let short = unsafe { GetSystemMetrics(SM_CXSCREEN).min(GetSystemMetrics(SM_CYSCREEN)) } as f32;
+        self.layout = Layout::new(&s, self.nav, self.layout.width, self.layout.height, short, self.layout.scale);
     }
     fn panel(&self, tab: Tab) -> Panel {
         Panel::new(tab, self.own, self.layout.width, self.layout.height, self.layout.scale)
@@ -474,6 +490,10 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     unsafe { _ = SetFocus(Some(edit)) };
     assert!(r.focused(), "could not focus the test window");
     r.clear();
+    if std::env::args().nth(3).as_deref() == Some("new") {
+        newest(&mut r, &data, out, button);
+        return Ok(());
+    }
 
     // --- every plain key sends exactly its own key code
     let mut wrong = Vec::new();
@@ -1074,11 +1094,12 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     r.choose(Tab::Keys, PanelTarget::Button(Button::Bar));
     let tool = |name: &str| TOOLS.iter().position(|t| t.0 == name).unwrap() as u8;
     let place = |r: &Rig, bar: &Bar, what: BarTarget| {
-        let p = BarPage::new(bar, r.layout.width, r.layout.height, r.layout.scale);
+        let p = BarPage::new(Group::Other, bar, r.layout.width, r.layout.height, r.layout.scale);
         r.on_screen(match what {
             BarTarget::Done => p.done,
             BarTarget::Reset => p.reset,
             BarTarget::Tool(t) => p.tiles().find(|x| x.0 == t).unwrap().1,
+            BarTarget::Group(g) => p.groups.iter().find(|x| x.0 == g).unwrap().1,
         })
     };
     let mut bar = Bar::default();
@@ -1114,48 +1135,53 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     check("a new button works", got == [0x11, 0x53], format!("{got:x?}"));
 
     // --- buttons for whatever is playing
-    let player = Player::new(win)?;
-    player.play("Night Drive", "The Lanterns")?;
-    let shown = Instant::now();
-    pump(1500);
-    r.media = Playing::Yes;
-    r.sync(Mode::Full, true);
-    r.picture(out, "live-media");
-    let events = |want: i32| {
-        let t = Instant::now();
-        while PLAYER.load(Relaxed) != want && t.elapsed().as_millis() < 1500 {
-            pump(10);
-        }
-        PLAYER.load(Relaxed)
-    };
-    r.tap("Pause");
-    let one = events(1);
-    player.set(MediaPlaybackStatus::Paused)?;
-    pump(500);
-    r.media = Playing::Paused;
-    r.sync(Mode::Full, true);
-    r.picture(out, "live-media-paused");
-    r.tap("Play");
-    let two = events(101);
-    player.set(MediaPlaybackStatus::Playing)?;
-    pump(500);
-    r.media = Playing::Yes;
-    r.sync(Mode::Full, true);
-    r.tap("Next");
-    let three = events(10101);
-    check("music can be paused, played and skipped", (one, two, three) == (1, 101, 10101), format!("{one}, {two}, {three}; {:.1} s", shown.elapsed().as_secs_f32()));
-    let gone = r.key("Pause");
-    player.set(MediaPlaybackStatus::Closed)?;
-    drop(player);
-    pump(900);
-    r.media = Playing::Nothing;
-    r.sync(Mode::Full, true);
-    KEYS.take();
-    r.touch.tap(gone);
-    r.tap("Undo");
-    pump(100);
-    let got: Vec<u32> = KEYS.take().iter().map(|k| k.0).collect();
-    check("the buttons go when the music ends", got == [0x11, 0x5A], format!("{got:x?}"));
+    // A real one would get the taps, and somebody may be listening to it.
+    if somebody_plays() {
+        println!("SKIP media buttons (something else is playing)");
+    } else {
+        let player = Player::new(win)?;
+        player.play("Night Drive", "The Lanterns")?;
+        let shown = Instant::now();
+        pump(1500);
+        r.media = Playing::Yes;
+        r.sync(Mode::Full, true);
+        r.picture(out, "live-media");
+        let events = |want: i32| {
+            let t = Instant::now();
+            while PLAYER.load(Relaxed) != want && t.elapsed().as_millis() < 1500 {
+                pump(10);
+            }
+            PLAYER.load(Relaxed)
+        };
+        r.tap("Pause");
+        let one = events(1);
+        player.set(MediaPlaybackStatus::Paused)?;
+        pump(500);
+        r.media = Playing::Paused;
+        r.sync(Mode::Full, true);
+        r.picture(out, "live-media-paused");
+        r.tap("Play");
+        let two = events(101);
+        player.set(MediaPlaybackStatus::Playing)?;
+        pump(500);
+        r.media = Playing::Yes;
+        r.sync(Mode::Full, true);
+        r.tap("Next");
+        let three = events(10101);
+        check("music can be paused, played and skipped", (one, two, three) == (1, 101, 10101), format!("{one}, {two}, {three}; {:.1} s", shown.elapsed().as_secs_f32()));
+        let gone = r.key("Pause");
+        player.set(MediaPlaybackStatus::Closed)?;
+        drop(player);
+        pump(900);
+        r.media = Playing::Nothing;
+        r.sync(Mode::Full, true);
+        KEYS.take();
+        r.touch.tap(gone);
+        r.tap("Undo");
+        pump(100);
+        let got: Vec<u32> = KEYS.take().iter().map(|k| k.0).collect();
+        check("the buttons go when the music ends", got == [0x11, 0x5A], format!("{got:x?}"));
+    }
     r.clear();
     r.press(Control::Settings);
     r.choose(Tab::Themes, PanelTarget::Tab(Tab::Keys));
@@ -1197,6 +1223,8 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     r.choose(Tab::Themes, PanelTarget::Tab(Tab::Trackpad));
     r.choose(Tab::Trackpad, PanelTarget::Flip(Item::PadAway));
     r.choose(Tab::Trackpad, PanelTarget::Close);
+
+    newest(&mut r, &data, out, button);
 
     // --- modes
     unsafe { _ = SetFocus(Some(edit)) }; // the clicks above moved it to the button
@@ -1369,11 +1397,296 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     Ok(())
 }
 
+/// What came with 0.4: shortcuts of the trackpad, command keys, what is behind Glass, and a
+/// setup for each app. The test window has focus, and the trackpad is shown.
+fn newest(r: &mut Rig, data: &str, out: &str, button: HWND) {
+    let saved = || std::fs::read_to_string(format!("{data}\\Bramble\\settings.txt")).unwrap_or_default();
+    let has = |line: &str| saved().lines().any(|l| l == line);
+    let tool = |name: &str| TOOLS.iter().position(|t| t.0 == name).unwrap() as u8;
+    let keys = || KEYS.take().iter().map(|k| k.0).collect::<Vec<u32>>();
+    let (main, edit) = (r.window, r.edit);
+
+    // --- shortcuts of the trackpad
+    let surface = r.layout.pad.unwrap().surface;
+    let pad = r.on_screen(surface);
+    let b = frame(button);
+    unsafe { _ = SetCursorPos(b.right + 60, (b.top + b.bottom) / 2) };
+    pump(60);
+    let menus = MENUS.load(Relaxed);
+    r.touch.down(0, pad);
+    for _ in 0..24 {
+        r.touch.to(0, pad);
+        pump(30);
+    }
+    let early = MENUS.load(Relaxed) - menus;
+    r.touch.up(0);
+    pump(200);
+    check("holding still, then lifting right-clicks", (early, MENUS.load(Relaxed) - menus) == (0, 1), format!("{early}, then {}", MENUS.load(Relaxed) - menus));
+    let middle = MIDDLE.load(Relaxed);
+    for (id, by) in [(0, -90), (1, 0), (2, 90)] {
+        r.touch.down(id, (pad.0 + by, pad.1));
+        pump(35);
+    }
+    for id in 0..3 {
+        r.touch.up(id);
+    }
+    pump(250);
+    check("three fingers that do not land at once middle-click", MIDDLE.load(Relaxed) - middle == 1, MIDDLE.load(Relaxed) - middle);
+    let page = |r: &Rig, picking| GesturePage::new(picking, r.layout.width, r.layout.height, r.layout.scale);
+    let open = |r: &mut Rig| {
+        r.press(Control::Settings);
+        r.choose(Tab::Themes, PanelTarget::Tab(Tab::Trackpad));
+        r.choose(Tab::Trackpad, PanelTarget::Button(Button::Gestures));
+    };
+    let tap = |r: &mut Rig, at: Rect| {
+        let at = r.on_screen(at);
+        r.touch.tap(at);
+        pump(450);
+    };
+    open(r);
+    let row = page(r, None).rows.iter().find(|(g, _)| *g == Gesture::LeftCorner).unwrap().1;
+    tap(r, row);
+    r.picture(out, "live-gestures-choices");
+    let choice = page(r, Some(Gesture::LeftCorner)).choices.iter().find(|(d, _)| *d == Does::Tool(tool("save"))).unwrap().1;
+    tap(r, choice);
+    r.picture(out, "live-gestures");
+    let done = page(r, None).done;
+    tap(r, done);
+    r.choose(Tab::Trackpad, PanelTarget::Close);
+    check("a corner can be given something to do", saved().contains("corner=save"), saved().lines().find(|l| l.starts_with("gesture_")).unwrap_or("not saved"));
+    unsafe { _ = SetFocus(Some(edit)) };
+    pump(200);
+    keys();
+    let corner = r.on_screen(Rect::new(surface.x + 6.0, surface.y + 6.0, 24.0, 24.0));
+    r.touch.tap(corner);
+    pump(300);
+    let got = keys();
+    check("tapping the corner does it", got == [0x11, 0x53], format!("{got:x?}"));
+    open(r);
+    let reset = page(r, None).reset;
+    tap(r, reset);
+    tap(r, done);
+    r.choose(Tab::Trackpad, PanelTarget::Close);
+    check("shortcuts can be reset", !saved().contains("gesture_"), "");
+
+    // --- command keys
+    unsafe { _ = SetFocus(Some(edit)) };
+    r.clear();
+    r.press(Control::Settings);
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::Keys));
+    r.choose(Tab::Keys, PanelTarget::Button(Button::Commands));
+    r.suit(Group::Other, None, true);
+    let file = || std::fs::read_to_string(format!("{data}\\Bramble\\commands.txt")).unwrap_or_default();
+    let command = |r: &mut Rig, list: &[Saved], draft: Option<Draft>, what: CommandTarget| {
+        let mut p = CommandPage::new(list, r.side, r.layout.scale);
+        p.draft = draft;
+        p.fit(list, r.side, r.layout.scale);
+        let at = match what {
+            CommandTarget::Run(i) => Rect { w: p.cards[i].w / 2.0, ..p.cards[i] },
+            CommandTarget::Edit(i) => CommandPage::edit(p.cards[i], p.scale),
+            _ => p.header.iter().find(|(t, _)| *t == what).unwrap().1,
+        };
+        let at = r.on_screen(at);
+        r.touch.tap(at);
+        pump(400);
+    };
+    r.picture(out, "live-commands-empty");
+    command(r, &[], None, CommandTarget::New);
+    r.word("Greet");
+    r.tap("\u{E751}");
+    r.word("hi theree");
+    r.tap("\u{E750}");
+    r.picture(out, "live-commands-new");
+    let leaked = r.text();
+    command(r, &[], Some(Draft::new("")), CommandTarget::Save);
+    let list = [Saved { name: "Greet".into(), text: "hi there\n".into() }];
+    check("a command is written with Bramble's own keys", leaked.is_empty() && file().contains("Greet = hi there<Enter>"), format!("{leaked:?} {:?}", file().lines().last()));
+    command(r, &list, None, CommandTarget::Run(0));
+    pump(400);
+    r.picture(out, "live-commands");
+    r.expect("one tap types it and presses Enter", "hi there\r\n");
+    r.word("ok");
+    r.expect("and typing goes on beside the commands", "ok");
+    command(r, &list, None, CommandTarget::Edit(0));
+    for _ in 0..2 {
+        command(r, &list, Some(Draft::of(0, &list[0])), CommandTarget::Delete);
+    }
+    check("it can be deleted", !file().contains("Greet"), "");
+    command(r, &[], None, CommandTarget::Close);
+    r.sync(Mode::Full, true);
+
+    // --- what is behind Glass
+    r.press(Control::Settings);
+    r.choose(Tab::Themes, PanelTarget::UseTheme(ThemeId::Glass as usize));
+    let mut looks = Vec::new();
+    for (i, name) in [(2, "tinted"), (1, "blurred"), (0, "none")] {
+        r.choose(Tab::Themes, PanelTarget::Choose(Item::Behind, i));
+        r.choose(Tab::Themes, PanelTarget::Close);
+        r.picture(out, &format!("live-glass-{name}"));
+        looks.push((has(&format!("glass_background={name}")), std::fs::read(format!("{out}\\live-glass-{name}.bmp")).unwrap_or_default()));
+        if i > 0 {
+            r.press(Control::Settings);
+        }
+    }
+    let differ = looks[0].1 != looks[1].1 && looks[1].1 != looks[2].1;
+    check("the background of Glass can be chosen", looks.iter().all(|l| l.0) && differ, "");
+    unsafe { _ = SetFocus(Some(edit)) };
+    r.clear();
+    let (g, h) = (r.key("g"), r.key("h"));
+    r.touch.tap(((g.0 + h.0) / 2, g.1));
+    pump(100);
+    let got = r.text();
+    check("with nothing behind the keys, the gaps still take touches", got == "g" || got == "h", format!("{got:?}"));
+    r.clear();
+    r.press(Control::Settings);
+    r.choose(Tab::Themes, PanelTarget::UseTheme(0));
+
+    // --- a setup for each app
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::Apps));
+    r.picture(out, "live-apps");
+    r.choose(Tab::Apps, PanelTarget::Button(Button::Bar));
+    let bars = |r: &Rig, group: Group, what: BarTarget| {
+        let p = BarPage::new(group, &group.bar(), r.layout.width, r.layout.height, r.layout.scale);
+        match what {
+            BarTarget::Done => p.done,
+            BarTarget::Reset => p.reset,
+            BarTarget::Tool(t) => p.tiles().find(|x| x.0 == t).unwrap().1,
+            BarTarget::Group(g) => p.groups.iter().find(|x| x.0 == g).unwrap().1,
+        }
+    };
+    let at = bars(r, Group::Terminal, BarTarget::Group(Group::Browser));
+    tap(r, at);
+    let at = bars(r, Group::Browser, BarTarget::Tool(tool("find")));
+    tap(r, at);
+    r.picture(out, "live-bar-browser");
+    let line = saved().lines().find(|l| l.starts_with("bar_left")).unwrap_or("not saved").to_string();
+    check("browsers have an action bar of their own", line.starts_with("bar_left_browser=") && !line.contains("find"), &line);
+    let at = bars(r, Group::Browser, BarTarget::Reset);
+    tap(r, at);
+    tap(r, done);
+    unsafe { _ = SetFocus(Some(edit)) };
+    r.press(Control::Trackpad);
+    r.sync(Mode::Full, false);
+    let height = |r: &Rig| r.at.bottom - r.at.top;
+    let usual = height(r);
+    for (name, group) in [("putty", Group::Terminal), ("chrome", Group::Browser)] {
+        let Some(mut other) = Other::open(&mut r.touch, out, name) else {
+            check(&format!("a window that passes for {name}"), false, "did not come to the front");
+            continue;
+        };
+        (r.window, r.edit) = (other.window, other.edit);
+        pump(1500);
+        r.suit(group, None, false);
+        r.picture(out, &format!("live-{name}"));
+        match group {
+            Group::Terminal => {
+                check("a terminal brings the F1 to F12 row", height(r) > usual + 40, format!("{usual} -> {}", height(r)));
+                r.word("ls /etc");
+                r.expect("and its keys are where they show", "ls /etc");
+            }
+            _ => {
+                let p = r.on_screen(r.layout.pad.unwrap().surface);
+                let (mut a, mut b) = (POINT::default(), POINT::default());
+                r.touch.down(0, p);
+                r.touch.slide(0, p, (p.0 + 30, p.1), 6);
+                unsafe { _ = GetCursorPos(&mut a) };
+                r.touch.slide(0, (p.0 + 30, p.1), (p.0 + 80, p.1), 6);
+                unsafe { _ = GetCursorPos(&mut b) };
+                r.touch.up(0);
+                pump(100);
+                check("a browser brings the trackpad", b.x > a.x + 15, format!("{} -> {}", a.x, b.x));
+                r.press(Control::Trackpad);
+                r.suit(group, Some(false), false);
+                r.word("wide");
+                r.expect("its button puts it away for now", "wide");
+                check("without changing the setup", has("trackpad=off") && !has("browser_trackpad=off"), "");
+            }
+        }
+        other.close();
+        (r.window, r.edit) = (main, edit);
+        let e = frame(main);
+        r.touch.tap((e.right - 60, e.bottom - 60));
+        pump(200);
+        unsafe { _ = SetFocus(Some(edit)) };
+        pump(1500);
+        r.sync(Mode::Full, false);
+        r.clear();
+        r.word("back");
+        r.expect(&format!("after {name} everything is as usual again"), "back");
+        check("and as high as before", height(r) == usual, format!("{usual} -> {}", height(r)));
+    }
+    r.press(Control::Trackpad);
+    r.sync(Mode::Full, true);
+}
+
+/// A window of a program with another name: this one, copied.
+struct Other {
+    child: Child,
+    window: HWND,
+    edit: HWND,
+}
+
+impl Other {
+    fn open(touch: &mut Touch, out: &str, name: &str) -> Option<Self> {
+        let exe = format!("{out}\\{name}.exe");
+        std::fs::copy(std::env::current_exe().ok()?, &exe).ok()?;
+        let child = Command::new(&exe).arg("window").spawn().ok()?;
+        unsafe { _ = AllowSetForegroundWindow(child.id()) };
+        let mut other = Self { child, window: HWND::default(), edit: HWND::default() };
+        let t = Instant::now();
+        while t.elapsed().as_millis() < 4000 {
+            pump(400);
+            unsafe {
+                let Ok(w) = FindWindowW(w!("BrambleOther"), None) else { continue };
+                if GetForegroundWindow() != w {
+                    let r = frame(w);
+                    touch.tap((r.right - 30, r.bottom - 30));
+                    pump(200);
+                }
+                if GetForegroundWindow() == w {
+                    other.window = w;
+                    other.edit = FindWindowExW(Some(w), None, w!("EDIT"), None).ok()?;
+                    return Some(other);
+                }
+            }
+        }
+        other.close();
+        None
+    }
+    fn close(&mut self) {
+        _ = self.child.kill();
+        _ = self.child.wait();
+    }
+    /// What the copy does: a text box, for a minute at most.
+    fn be() -> Result<()> {
+        unsafe {
+            _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            extern "system" fn plain(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: w!("BrambleOther"), hbrBackground: HBRUSH(6 as _), ..Default::default() });
+            let win = CreateWindowExW(WS_EX_TOPMOST, w!("BrambleOther"), w!("Another program"), WS_POPUP | WS_CAPTION | WS_VISIBLE,
+                100, 100, 700, 300, None, None, None, None)?;
+            let edit = CreateWindowExW(Default::default(), w!("EDIT"), PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32), 20, 20, 600, 180, Some(win), None, None, None)?;
+            _ = SetForegroundWindow(win);
+            _ = SetFocus(Some(edit));
+        }
+        pump(60_000);
+        Ok(())
+    }
+}
+
 fn clips_of(text: &str) -> (Clips, u64) {
     let mut clips = Clips::default();
     clips.add(Body::Text(text.into()), 50);
     let id = clips.list[0].id;
     (clips, id)
+}
+
+fn somebody_plays() -> bool {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+    Manager::RequestAsync().and_then(|m| m.join()).and_then(|m| m.GetCurrentSession()).is_ok()
 }
 
 /// Looks like a music player to Windows, but makes no sound.
@@ -1570,6 +1883,10 @@ impl Drop for Clipboard {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("window") {
+        _ = Other::be();
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let (exe, out) = (args.next().expect("path to bramble.exe"), args.next().unwrap_or(".".into()));
     let mut child = None;

@@ -4,7 +4,9 @@ use super::material::Button as Kind;
 use super::*;
 use crate::bar::{Bar, BarPage, BarTarget};
 use crate::clips::{Body, Card, Clip, ClipPage, ClipTarget, Clips, ROW_H, TEXT_SIZE};
+use crate::commands::{CommandPage, CommandTarget, Draft, FIELD_TEXT, Field, Saved};
 use crate::editor::{EditTarget, Editor, Knob, Part};
+use crate::gestures::{Does, Gesture, GesturePage, PadTarget};
 use crate::panel::{Button, Note, Panel, PanelTarget, Slider};
 use crate::layout::TOOLS;
 use crate::settings::Spec;
@@ -150,7 +152,7 @@ impl Painter {
         let mine = i.checked_sub(ThemeId::ALL.len()).and_then(|i| own.get(i));
         let (name, theme, current) = match (built_in, mine) {
             (Some(id), _) => {
-                (id.name(), Theme::new(id, settings.accent(id)), settings.own_theme.is_none() && settings.theme_id() == id)
+                (id.name(), settings.built_in(id), settings.own_theme.is_none() && settings.theme_id() == id)
             }
             (_, Some(o)) => (&o.name[..], Theme::of(&o.recipe), settings.own_theme.as_ref() == Some(&o.name)),
             _ => return Ok(()),
@@ -170,12 +172,15 @@ impl Painter {
         Ok(())
     }
 
-    /// A few keys in some theme. Behind see-through ones there is something colourful.
+    /// A few keys in some theme. Frosted ones have something colourful behind them; if nothing
+    /// is blurred, there are the squares that stand for "see-through" everywhere.
     fn sample(&self, rt: &ID2D1RenderTarget, r: Rect, theme: Theme, s: f32, large: bool) -> Result<()> {
         let radius = 8.0 * s;
         let other = self.dressed(theme);
         unsafe {
-            if theme.style.glassy() {
+            if theme.style == Style::Clear {
+                self.squares(rt, r, 8.0 * s)?;
+            } else if theme.style == Style::Frosted {
                 let stops = [(0.0, 0x1C4E9E, 1.0), (0.5, 0x6A4BB8, 1.0), (1.0, 0xC65B7C, 1.0)];
                 rt.FillRoundedRectangle(&rounded(r, radius), &self.linear(rt, v(r.x, r.y), v(r.right(), r.bottom()), &stops)?);
             }
@@ -190,6 +195,25 @@ impl Painter {
             other.key_at(rt, &l, k, k.face, Look::default(), light, press)?;
         }
         Ok(())
+    }
+
+    fn squares(&self, rt: &ID2D1RenderTarget, r: Rect, size: f32) -> Result<()> {
+        let size = size.round();
+        unsafe {
+            rt.PushAxisAlignedClip(&rectf(r), D2D1_ANTIALIAS_MODE_ALIASED);
+            let drawn = (|| {
+                rt.FillRectangle(&rectf(r), &self.solid(rt, 0x53565C, 1.0)?);
+                let light = self.solid(rt, 0x6C7077, 1.0)?;
+                let (columns, rows) = ((r.w / size).ceil() as usize, (r.h / size).ceil() as usize);
+                for (x, y) in (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y))).filter(|(x, y)| (x + y) % 2 == 0) {
+                    let at = Rect::new(r.x.round() + size * x as f32, r.y.round() + size * y as f32, size, size);
+                    rt.FillRectangle(&rectf(at), &light);
+                }
+                Ok(())
+            })();
+            rt.PopAxisAlignedClip();
+            drawn
+        }
     }
 
     fn setting_slider(&self, rt: &ID2D1RenderTarget, x: &Slider, spec: &Spec, value: i32, pressed: Option<PanelTarget>, s: f32) -> Result<()> {
@@ -383,6 +407,9 @@ impl Painter {
         let down = p.scroll.at.round();
         let up = |r: Rect| Rect { y: r.y - down, ..r };
         unsafe { rt.PushAxisAlignedClip(&rectf(p.body), D2D1_ANTIALIAS_MODE_ALIASED) };
+        for (g, r) in &p.groups {
+            self.chip(rt, up(*r), g.title(), *g == p.group, pressed == Some(BarTarget::Group(*g)), s)?;
+        }
         for (text, r) in &p.headings {
             self.write(rt, text, Font::Label, Rect { x: r.x + 6.0 * s, ..up(*r) }, 13.0 * s, (t.accent_text, 1.0))?;
         }
@@ -422,16 +449,254 @@ impl Painter {
         Ok(())
     }
 
+    // ---- command keys ----------------------------------------------------
+
+    pub fn paint_commands(&self, rt: &ID2D1RenderTarget, p: &CommandPage, saved: &[Saved], pressed: Option<CommandTarget>, status: Option<&str>) -> Result<()> {
+        let (t, s) = (&self.theme, p.scale);
+        let title = match &p.draft {
+            None => "Commands",
+            Some(Draft { sure: true, .. }) => "Delete it?",
+            Some(Draft { of: None, .. }) => "New",
+            Some(_) => "Change",
+        };
+        let ink = if status.is_some() { t.accent_text } else { t.letter };
+        let title = status.unwrap_or(title);
+        let size = (17.0 * s).min(p.title.w / (title.chars().count() as f32 * 0.6));
+        // Where there is no room to read it, the buttons have to do.
+        if size > 8.0 * s {
+            self.write(rt, title, Font::Label, p.title, size, (ink, 1.0))?;
+        }
+        let sure = p.draft.as_ref().is_some_and(|d| d.sure);
+        for (target, r) in &p.header {
+            let touched = pressed == Some(*target);
+            let (name, icon, kind) = match target {
+                CommandTarget::Close | CommandTarget::Cancel => ("", "\u{E8BB}", Kind::Text),
+                CommandTarget::Earlier => ("", "\u{E70E}", Kind::Text),
+                CommandTarget::Later => ("", "\u{E70D}", Kind::Text),
+                CommandTarget::New => ("New", "\u{E710}", Kind::Filled),
+                CommandTarget::Delete => (if sure { "Delete?" } else { "Delete" }, if sure { "\u{E73E}" } else { "\u{E74D}" }, Kind::Danger),
+                _ => ("Save", "\u{E73E}", Kind::Filled),
+            };
+            if !p.compact && !name.is_empty() {
+                self.button(rt, r.inset(3.0 * s), name, kind, touched, s)?;
+                continue;
+            }
+            if kind == Kind::Filled || (kind == Kind::Danger && sure) {
+                let d = (40.0 * s).min(r.w).min(r.h);
+                let (x, y) = r.center();
+                let fill = if kind == Kind::Filled { t.accent_ink() } else { (t.locked, 0.25) };
+                self.fill(rt, Rect::new((x - d / 2.0).round(), (y - d / 2.0).round(), d, d), d / 2.0, fill)?;
+            }
+            let ink = match kind {
+                Kind::Filled => t.on_accent,
+                Kind::Danger => t.locked,
+                _ => t.letter,
+            };
+            self.icon_button(rt, *r, icon, 15.0 * s, (ink, 1.0), touched, s)?;
+        }
+        if let Some(draft) = &p.draft {
+            return self.command_draft(rt, p, draft, pressed);
+        }
+        if saved.is_empty() {
+            let (x, y) = p.body.center();
+            for (i, line) in ["Save a command here once,", "then type it with one tap."].iter().enumerate() {
+                let at = Rect::new(x - p.body.w / 2.0, y + (i as f32 - 1.0) * 24.0 * s, p.body.w, 24.0 * s);
+                self.fitted(rt, line, Font::Word, at, 15.0 * s, (t.legend, 1.0))?;
+            }
+            return Ok(());
+        }
+        unsafe { rt.PushAxisAlignedClip(&rectf(p.body), D2D1_ANTIALIAS_MODE_ALIASED) };
+        let drawn = self.command_cards(rt, p, saved, pressed);
+        unsafe { rt.PopAxisAlignedClip() };
+        drawn?;
+        self.scrollbar(rt, p.body, p.scroll.at, p.scroll.max, s)
+    }
+
+    fn command_cards(&self, rt: &ID2D1RenderTarget, p: &CommandPage, saved: &[Saved], pressed: Option<CommandTarget>) -> Result<()> {
+        let (t, s) = (&self.theme, p.scale);
+        for (i, r) in p.visible() {
+            let Some(c) = saved.get(i) else { continue };
+            self.fill(rt, r, 12.0 * s, t.special)?;
+            if pressed == Some(CommandTarget::Run(i)) {
+                self.fill(rt, r, 12.0 * s, (t.letter, 0.12))?;
+            }
+            let edit = CommandPage::edit(r, s);
+            let room = Rect { x: r.x + 14.0 * s, w: edit.x - r.x - 16.0 * s, ..r };
+            let name = Rect { y: r.y + 8.0 * s, h: 26.0 * s, ..room };
+            let size = (15.5 * s).min(room.w / (c.name.chars().count().max(1) as f32 * 0.54)).max(11.0 * s);
+            self.write(rt, &c.name, Font::Label, name, size, (t.letter, 1.0))?;
+            let size = (12.0 * s).round();
+            let columns = (room.w / (size * 0.586)) as usize;
+            let mut text = c.preview() + if c.enters() { " \u{23CE}" } else { "" };
+            if text.chars().count() > columns {
+                text = text.chars().take(columns.saturating_sub(1)).chain(['\u{2026}']).collect();
+            }
+            self.write(rt, &text, Font::Code, Rect { y: r.y + 37.0 * s, h: 20.0 * s, ..room }, size, (t.legend, 1.0))?;
+            self.icon_button(rt, edit, "\u{E70F}", 15.0 * s, (t.letter, 0.8), pressed == Some(CommandTarget::Edit(i)), s)?;
+        }
+        Ok(())
+    }
+
+    /// Material's text fields, and a row with a switch.
+    fn command_draft(&self, rt: &ID2D1RenderTarget, p: &CommandPage, draft: &Draft, pressed: Option<CommandTarget>) -> Result<()> {
+        let (t, s) = (&self.theme, p.scale);
+        for (field, label) in [(Field::Name, "Name"), (Field::Text, "Command")] {
+            let r = p.fields[field as usize];
+            let current = draft.field == field;
+            self.fill(rt, r, 10.0 * s, t.special)?;
+            if pressed == Some(CommandTarget::Field(field)) {
+                self.fill(rt, r, 10.0 * s, (t.letter, 0.08))?;
+            }
+            self.stroke(rt, r, 10.0 * s, if current { (t.accent, 1.0) } else { t.outline() }, if current { 2.0 } else { 1.0 } * s)?;
+            let line = CommandPage::line(r, s);
+            let above = Rect { y: r.y + 4.0 * s, h: line.y - r.y - 2.0 * s, ..line };
+            self.write(rt, label, Font::Label, above, (12.0 * s).min(above.h * 0.8), (if current { t.accent_text } else { t.legend }, 1.0))?;
+            let (letter, room) = CommandPage::letters(r, s);
+            let (_, shown, caret) = draft.window(field, room);
+            let size = (FIELD_TEXT * s).round();
+            let y = (line.center().1 - size * 0.62).round();
+            self.write(rt, &shown, Font::Code, Rect { y, h: size * 1.4, w: line.w + 8.0 * s, ..line }, size, (t.letter, 1.0))?;
+            if current {
+                let x = (line.x + caret as f32 * letter).round();
+                self.fill(rt, Rect::new(x, y - 1.0 * s, 2.0 * s, size * 1.35), 0.0, (t.accent_text, 1.0))?;
+            }
+        }
+        let r = p.enter;
+        self.fill(rt, r, 10.0 * s, t.special)?;
+        if pressed == Some(CommandTarget::Enter) {
+            self.fill(rt, r, 10.0 * s, (t.letter, 0.08))?;
+        }
+        let (w, h) = (52.0 * s, 32.0 * s);
+        let switch = Rect::new(r.right() - w - 12.0 * s, (r.center().1 - h / 2.0).round(), w, h);
+        let title = "Press Enter afterwards";
+        let room = Rect { x: r.x + 14.0 * s, w: switch.x - r.x - 20.0 * s, ..r };
+        let size = (15.0 * s).min(room.w / (title.len() as f32 * 0.52));
+        self.write(rt, title, Font::Label, room, size, (t.letter, 1.0))?;
+        self.switch(rt, switch, draft.enter, s)
+    }
+
+    // ---- trackpad shortcuts ----------------------------------------------
+
+    pub fn paint_gestures(&self, rt: &ID2D1RenderTarget, p: &GesturePage, settings: &Settings, pressed: Option<PadTarget>) -> Result<()> {
+        let (t, s) = (&self.theme, p.scale);
+        let title = p.picking.map_or("Trackpad shortcuts", Gesture::title);
+        self.write(rt, title, Font::Label, p.title, 18.0 * s, (t.letter, 1.0))?;
+        let hint = if p.picking.is_some() { "What should it do?" } else { "Tap one to change what it does." };
+        if p.hint.w > 180.0 * s {
+            self.fitted(rt, hint, Font::Word, p.hint.inset(6.0 * s), 14.0 * s, (t.legend, 1.0))?;
+        }
+        if p.picking.is_some() {
+            self.icon_button(rt, p.back, "\u{E72B}", 15.0 * s, (t.letter, 1.0), pressed == Some(PadTarget::Back), s)?;
+        } else {
+            self.button(rt, p.reset.inset(3.0 * s), "Reset", Kind::Text, pressed == Some(PadTarget::Reset), s)?;
+            self.button(rt, p.done.inset(3.0 * s), "Done", Kind::Filled, pressed == Some(PadTarget::Done), s)?;
+        }
+        self.divider(rt, p.body.x, p.body.y - 1.0, p.body.w)?;
+        unsafe { rt.PushAxisAlignedClip(&rectf(p.body), D2D1_ANTIALIAS_MODE_ALIASED) };
+        let drawn = match p.picking {
+            Some(g) => self.gesture_choices(rt, p, settings.gestures.get(g), pressed),
+            None => self.gesture_list(rt, p, settings, pressed),
+        };
+        unsafe { rt.PopAxisAlignedClip() };
+        drawn?;
+        self.scrollbar(rt, p.body, p.scroll.at, p.scroll.max, s)
+    }
+
+    fn gesture_list(&self, rt: &ID2D1RenderTarget, p: &GesturePage, settings: &Settings, pressed: Option<PadTarget>) -> Result<()> {
+        let (t, s) = (&self.theme, p.scale);
+        let down = p.scroll.at.round();
+        let up = |r: Rect| Rect { y: r.y - down, ..r };
+        let pad = 14.0 * s;
+        for (g, card) in &p.rows {
+            let (r, (first, last)) = (up(*card), p.ends(*card));
+            self.list_item(rt, r, first, last, t.special, s)?;
+            if pressed == Some(PadTarget::Gesture(*g)) {
+                self.list_item(rt, r, first, last, (t.letter, 0.10), s)?;
+            }
+            let half = (r.w * 0.52).round();
+            let title = Rect { x: r.x + pad, w: half - pad, ..r };
+            let size = (15.0 * s).min(title.w / (g.title().chars().count() as f32 * 0.52));
+            self.write(rt, g.title(), Font::Label, title, size, (t.letter, 1.0))?;
+            let does = settings.gestures.get(*g);
+            let ink = if does == Does::Nothing { (t.legend, 1.0) } else { (t.accent_text, 1.0) };
+            let next = Rect::new(r.right() - 34.0 * s, r.y, 26.0 * s, r.h);
+            self.write(rt, "\u{E76C}", Font::Icon, next, 11.0 * s, (t.legend, 1.0))?;
+            let icon = Rect::new(r.x + half, r.y, 34.0 * s, r.h);
+            self.does_icon(rt, does, icon, ink, s)?;
+            let name = Rect { x: icon.right() + 6.0 * s, w: next.x - icon.right() - 8.0 * s, ..r };
+            let size = (14.5 * s).min(name.w / (does.title().chars().count() as f32 * 0.52));
+            self.write(rt, does.title(), Font::Label, name, size, ink)?;
+        }
+
+        let row = &p.swipe;
+        let (first, last) = p.ends(row.card);
+        self.list_item(rt, up(row.card), first, last, t.special, s)?;
+        let spec = row.item.spec();
+        let size = (15.0 * s).min(row.title.w / (spec.title.chars().count() as f32 * 0.52));
+        self.write(rt, spec.title, Font::Label, up(row.title), size, (t.letter, 1.0))?;
+        let cells: Vec<Rect> = row.choices.iter().map(|r| up(*r)).collect();
+        let touched = (0..cells.len()).find(|i| pressed == Some(PadTarget::Swipe(*i)));
+        self.segments(rt, &cells, spec.options(), settings.get(row.item), touched, s)?;
+
+        let (r, (first, last)) = (up(p.note), p.ends(p.note));
+        self.list_item(rt, r, first, last, t.special, s)?;
+        let text = Rect { x: r.x + pad, w: p.windows.x - r.x - pad - 8.0 * s, ..r };
+        for (i, line) in ["Windows takes three fingers for itself.", "Switch that off there to use them here."].iter().enumerate() {
+            let at = Rect { y: r.center().1 + (i as f32 - 1.0) * 18.0 * s, h: 18.0 * s, ..text };
+            let size = (13.0 * s).min(at.w / (line.chars().count() as f32 * 0.5));
+            self.write(rt, line, Font::Label, at, size, (t.legend, 1.0))?;
+        }
+        self.button(rt, up(p.windows).inset(4.0 * s), "Windows settings", Kind::Outlined, pressed == Some(PadTarget::Windows), s)
+    }
+
+    fn gesture_choices(&self, rt: &ID2D1RenderTarget, p: &GesturePage, chosen: Does, pressed: Option<PadTarget>) -> Result<()> {
+        let (t, s) = (&self.theme, p.scale);
+        let down = p.scroll.at.round();
+        let up = |r: Rect| Rect { y: r.y - down, ..r };
+        for (text, r) in &p.headings {
+            self.write(rt, text, Font::Label, Rect { x: r.x + 6.0 * s, ..up(*r) }, 13.0 * s, (t.accent_text, 1.0))?;
+        }
+        for (does, r) in &p.choices {
+            let face = up(*r).inset(3.0 * s);
+            let current = *does == chosen;
+            self.fill(rt, face, 12.0 * s, if current { t.tonal() } else { t.special })?;
+            if pressed == Some(PadTarget::Does(*does)) {
+                self.fill(rt, face, 12.0 * s, (t.letter, 0.12))?;
+            }
+            if current {
+                self.stroke(rt, face, 12.0 * s, (t.accent, 1.0), 2.0 * s)?;
+            }
+            if let Does::Tool(tool) = does {
+                self.tool(rt, *tool, face, (t.letter, 1.0), t.legend, s)?;
+                continue;
+            }
+            self.does_icon(rt, *does, Rect { h: face.h * 0.68, ..face }, (t.letter, 1.0), s)?;
+            let below = Rect { y: face.y + face.h * 0.60, h: face.h * 0.34, ..face }.inset(1.0 * s);
+            self.fitted(rt, does.title(), Font::Word, below, 10.5 * s, (t.legend, 1.0))?;
+        }
+        Ok(())
+    }
+
+    fn does_icon(&self, rt: &ID2D1RenderTarget, does: Does, r: Rect, ink: Ink, s: f32) -> Result<()> {
+        match does {
+            Does::Nothing => self.write(rt, "\u{E738}", Font::Icon, r, 14.0 * s, ink),
+            Does::Click(_) => self.write(rt, "\u{E962}", Font::Icon, r, 18.0 * s, ink),
+            Does::Tool(t) => self.tool_icon(rt, t, r, ink, s),
+        }
+    }
+
+    fn tool_icon(&self, rt: &ID2D1RenderTarget, tool: u8, r: Rect, ink: Ink, s: f32) -> Result<()> {
+        let key = &TOOLS[tool as usize].1;
+        if matches!(key.action, Action::Control(Control::Mode(_) | Control::Trackpad)) {
+            return self.screen_icon(rt, key.action, r, s, ink);
+        }
+        self.label(rt, key.label, r, if is_icon(key.label) { 18.0 } else { 14.0 } * s, ink)
+    }
+
     /// A button of the action bar with its name underneath.
     fn tool(&self, rt: &ID2D1RenderTarget, tool: u8, r: Rect, ink: Ink, name_hex: u32, s: f32) -> Result<()> {
         let key = &TOOLS[tool as usize].1;
-        let top = Rect { h: r.h * 0.68, ..r };
-        if matches!(key.action, Action::Control(Control::Mode(_) | Control::Trackpad)) {
-            self.screen_icon(rt, key.action, top, s, ink)?;
-        } else {
-            let size = if is_icon(key.label) { 18.0 } else { 14.0 } * s;
-            self.label(rt, key.label, top, size, ink)?;
-        }
+        self.tool_icon(rt, tool, Rect { h: r.h * 0.68, ..r }, ink, s)?;
         let name = key.name.split(" (").next().unwrap_or_default().trim_end_matches(" keyboard");
         let below = Rect { y: r.y + r.h * 0.60, h: r.h * 0.34, ..r }.inset(1.0 * s);
         self.fitted(rt, name, Font::Word, below, 10.5 * s, (name_hex, 1.0))

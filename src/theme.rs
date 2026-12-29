@@ -129,6 +129,21 @@ impl Style {
     }
 }
 
+/// What Glass and Clear have behind their keys. The order is that of the setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behind {
+    /// Whatever is there, as it is.
+    Nothing,
+    /// The same, blurred.
+    Blur,
+    /// A dark tint, over a blur for Glass.
+    Tint,
+}
+
+impl Behind {
+    pub const ALL: [Behind; 3] = [Behind::Nothing, Behind::Blur, Behind::Tint];
+}
+
 /// What can be chosen about a theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recipe {
@@ -210,6 +225,15 @@ pub fn from_hsv(hue: f32, saturation: f32, value: f32) -> u32 {
     c(5.0) << 16 | c(3.0) << 8 | c(1.0)
 }
 
+/// Outline of light letters. The less is known about what is behind them, the more they need it.
+fn glow(style: Style) -> f32 {
+    match style {
+        Style::Frosted => 0.25,
+        Style::Clear => 0.7,
+        _ => 0.0,
+    }
+}
+
 fn blend(a: Ink, b: Ink, t: f32) -> Ink {
     (mix(a.0, b.0, t), a.1 + (b.1 - a.1) * t)
 }
@@ -249,29 +273,29 @@ impl Theme {
                 ..modern
             },
             ThemeId::Glass => Theme {
-                style: Style::Frosted,
-                background: (0x0D1220, 0.42),
+                style: Style::Clear,
+                background: (0x0D1220, 0.0),
                 key: (0xFFFFFF, 0.20),
                 special: (0xFFFFFF, 0.10),
                 rim: [(0xFFFFFF, 0.46), (0xFFFFFF, 0.06)],
                 shadow: 0.0,
                 legend: 0xD5DCE8,
-                accent_text: mix(accent, 0xFFFFFF, 0.55),
+                accent_text: mix(accent, 0xFFFFFF, 0.75),
                 locked: 0xFF9085,
-                text_shadow: 0.25,
+                text_shadow: glow(Style::Clear),
                 ..modern
             },
             ThemeId::Clear => Theme {
                 style: Style::Clear,
-                background: (0x05070C, 0.16),
+                background: (0x05070C, 0.0),
                 key: (0x10141C, 0.42),
                 special: (0x10141C, 0.26),
                 rim: [(0xFFFFFF, 0.50), (0xFFFFFF, 0.18)],
                 shadow: 0.0,
                 legend: 0xE2E7F0,
-                accent_text: mix(accent, 0xFFFFFF, 0.55),
+                accent_text: mix(accent, 0xFFFFFF, 0.75),
                 locked: 0xFF9085,
-                text_shadow: 0.7,
+                text_shadow: glow(Style::Clear),
                 ..modern
             },
             ThemeId::BlackBerry => Theme {
@@ -285,6 +309,17 @@ impl Theme {
             },
             _ => modern,
         }
+    }
+
+    /// Glass or Clear with something else behind the keys. The others stay as they are.
+    pub fn backed(self, id: ThemeId, behind: Behind) -> Self {
+        let (style, solid) = match (id, behind) {
+            (ThemeId::Glass | ThemeId::Clear, Behind::Blur) => (Style::Frosted, 0.0),
+            (ThemeId::Glass, Behind::Tint) => (Style::Frosted, 0.42),
+            (ThemeId::Clear, Behind::Tint) => (Style::Clear, 0.16),
+            _ => return self,
+        };
+        Theme { style, background: (self.background.0, solid), text_shadow: glow(style), ..self }
     }
 
     pub fn of(r: &Recipe) -> Self {
@@ -308,12 +343,7 @@ impl Theme {
             accent_text,
             on_accent: if contrast(0xFFFFFF, r.accent) < 2.7 { 0x111318 } else { 0xFFFFFF },
             locked: if dark_letters { 0xC5221F } else { 0xFF6B5E },
-            text_shadow: match r.style {
-                _ if dark_letters => 0.0,
-                Style::Frosted => 0.25,
-                Style::Clear => 0.7,
-                _ => 0.0,
-            },
+            text_shadow: if dark_letters { 0.0 } else { glow(r.style) },
         }
     }
 
@@ -511,6 +541,29 @@ mod tests {
                 for fill in [t.active(), t.accent_ink(), t.pressed(t.key, 1.0)] {
                     let got = contrast(t.on(fill), over(fill, t.background));
                     assert!(got >= 2.4, "{id:?}/{accent:06X}: {got:.1} on {fill:x?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glass_and_clear_have_nothing_behind_their_keys_unless_asked() {
+        for id in ThemeId::ALL {
+            let plain = Theme::new(id, ACCENTS[0]);
+            let [nothing, blur, tint] = Behind::ALL.map(|b| plain.backed(id, b));
+            assert_eq!(nothing.recipe(), plain.recipe());
+            if !matches!(id, ThemeId::Glass | ThemeId::Clear) {
+                assert_eq!((blur.recipe(), tint.recipe()), (plain.recipe(), plain.recipe()), "{id:?}");
+                continue;
+            }
+            assert_eq!((plain.style, plain.background.1), (Style::Clear, 0.0), "{id:?}");
+            assert_eq!((blur.style, blur.background.1), (Style::Frosted, 0.0), "{id:?}");
+            assert!(tint.background.1 > 0.0, "{id:?}");
+            for t in [nothing, blur, tint] {
+                assert_eq!((t.key, t.special), (plain.key, plain.special), "only what is behind them changes");
+                assert_eq!(Theme::of(&t.recipe()).text_shadow, t.text_shadow);
+                for fill in [t.active(), t.accent_ink(), t.pressed(t.key, 1.0)] {
+                    assert!(contrast(t.on(fill), over(fill, t.background)) >= 2.4, "{id:?} on {fill:x?}");
                 }
             }
         }

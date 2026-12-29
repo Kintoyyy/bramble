@@ -6,9 +6,12 @@ use crate::helper::{Helper, Kind};
 use crate::input::{self, Batch, PRESS, RELEASE, caps_lock_on};
 use crate::media::{Song, Watcher};
 use crate::typing::{Edit, Typing};
+use bramble::apps::Group;
 use bramble::clips::{Clips, Pixels};
+use bramble::commands::Saved;
+use bramble::gestures::{Does, Gesture};
 use bramble::hold::{Popup, others};
-use bramble::layout::{Action, Control, Key, Layout, Mode, Rect, Target, WheelPart, Zone, is_navigation, repeats, vk};
+use bramble::layout::{Action, Control, Key, Layout, Mode, Rect, TOOLS, Target, WheelPart, Zone, is_navigation, repeats, vk};
 use bramble::mods::{Mod, Mods};
 use bramble::motion::Fx;
 use bramble::pointer::{Area, Fence};
@@ -53,6 +56,8 @@ pub enum Command {
     /// Show the folder with the user's own themes.
     ThemeFolder,
     Website,
+    /// Windows' own settings for touch.
+    TouchSettings,
 }
 
 enum Held {
@@ -71,6 +76,8 @@ enum Held {
     Resize { dx: f32, dy: f32 },
     Pad,
     PadButton(Button),
+    /// Wrote something into a new command key instead of an app.
+    Draft { index: usize, action: Action },
     /// Held so long that its other characters came up. It has typed its own already.
     Others { index: usize, popup: Popup },
     /// The thumb on the scroll strip, and which part of it is held.
@@ -88,6 +95,8 @@ pub struct App {
     pub typing: Typing,
     /// Name of the button that was just pressed.
     pub caption: Option<&'static str>,
+    /// It is new, and has to go again some time.
+    pub caption_new: bool,
     /// Watches for things that play, if the settings want that.
     pub watcher: Option<Watcher>,
     /// What it said last, and the name of what is playing.
@@ -112,11 +121,18 @@ pub struct App {
     pub opened_itself: bool,
     /// It was asked back for this text box.
     pad_back: bool,
+    /// It was switched on or off for the program that is in use, whose setup says otherwise.
+    pad_asked: Option<bool>,
+    /// What kind of program is in use, and the one that the keyboard is set up for.
+    group: Group,
+    suited: Group,
     pub clipboard: Option<Clipboard>,
     pub clips: Clips,
     /// The picture that is open on the clipboard page.
     large: Option<(u64, Pixels)>,
     type_out: Option<TypeOut>,
+    /// What the command keys type.
+    saved: Vec<Saved>,
     /// Top-left corner of the window on screen.
     pub origin: (i32, i32),
     /// Short side of the screen in pixels.
@@ -147,6 +163,7 @@ impl App {
             fx: Fx::new(settings.motion()),
             typing: Typing::new(helper),
             caption: None,
+            caption_new: false,
             watcher: None,
             heard: None,
             song: String::new(),
@@ -163,10 +180,14 @@ impl App {
             pad_away: false,
             opened_itself: false,
             pad_back: false,
+            pad_asked: None,
+            group: Group::Other,
+            suited: Group::Other,
             clipboard: None,
             clips: Clips::default(),
             large: None,
             type_out: None,
+            saved: Vec::new(),
             origin: (0, 0),
             short: 1000.0,
             select: false,
@@ -199,6 +220,7 @@ impl App {
     /// Lays everything out again for a new size, keeping what the fingers are doing.
     pub fn fit(&mut self, w: i32, h: i32, scale: f32) {
         self.layout = Layout::new(&self.shown(), self.nav, w as f32, h as f32, self.short, scale);
+        self.pad.area = self.layout.pad.map(|p| p.surface).unwrap_or_default();
         self.fit_page();
         self.base = None;
         if let Some(t) = &self.target {
@@ -224,13 +246,13 @@ impl App {
 
     /// The settings with what is only so for the moment.
     pub fn shown(&self) -> Settings {
-        let on = self.settings.on(Item::Trackpad) && !self.pad_away;
-        Settings { clips: self.clips_open(), ..self.settings.clone() }.with(Item::Trackpad, on as i32)
+        let on = self.wants_pad() && !self.pad_away;
+        Settings { clips: self.beside_open(), ..self.settings.suited(self.suited) }.with(Item::Trackpad, on as i32)
     }
 
     /// Whether a page is open that takes the place of the keys.
     pub fn page_open(&self) -> bool {
-        self.page.is_some() && !self.clips_open()
+        self.page.is_some() && !self.beside_open()
     }
 
     pub fn page_shown(&self) -> bool {
@@ -243,20 +265,43 @@ impl App {
         self.type_out = None;
     }
 
+    /// Whether there is a trackpad in this program.
+    fn wants_pad(&self) -> bool {
+        self.pad_asked.or(self.settings.pad_for(self.suited)).unwrap_or(self.settings.on(Item::Trackpad))
+    }
+
     /// Whether the trackpad should make way for the text box that has focus.
     fn wants_pad_away(&self) -> bool {
         let text = self.typing.kind != Kind::Nothing;
-        text && !self.pad_back && self.settings.on(Item::PadAway) && self.settings.on(Item::Trackpad)
+        text && !self.pad_back && self.settings.on(Item::PadAway) && self.wants_pad()
     }
 
-    /// Something else has focus. Returns true if the trackpad has to come or go.
+    /// Another program is in use now.
+    pub fn enter_program(&mut self, group: Group) {
+        self.group = group;
+    }
+
+    /// Whether the two kinds of programs look any different.
+    fn differs(&self, a: Group, b: Group) -> bool {
+        a != b && self.settings.suited(a) != self.settings.suited(b)
+    }
+
+    /// Something else has focus. Returns true if the keyboard has to change for it.
     pub fn focus_moved(&mut self) -> bool {
         self.pad_back &= self.typing.kind != Kind::Nothing;
-        self.wants_pad_away() != self.pad_away
+        self.wants_pad_away() != self.pad_away || self.differs(self.group, self.suited)
     }
 
-    /// Moves the trackpad out of the way or back. The window has to be arranged after this.
-    pub fn settle_pad(&mut self) {
+    /// Sets the keyboard up for the program and the text box that have focus. The window has to
+    /// be arranged after this.
+    pub fn settle_focus(&mut self) {
+        if self.group != self.suited {
+            let before = std::mem::replace(&mut self.suited, self.group);
+            self.pad_asked = None;
+            if self.visible && self.differs(before, self.suited) {
+                self.say(self.suited.greeting());
+            }
+        }
         self.pad_away = self.wants_pad_away();
     }
 
@@ -389,9 +434,59 @@ impl App {
                     self.typing.forget();
                     b.mouse(out);
                 }
+                Out::Gesture(_) => {}
             }
         }
         b.send();
+    }
+
+    /// Does what the settings say about the gesture among these, if there is one.
+    fn gesture(&mut self, outs: &[Out]) -> Option<Command> {
+        let gesture = outs.iter().find_map(|o| if let Out::Gesture(g) = o { Some(*g) } else { None })?;
+        match self.settings.gestures.get(gesture) {
+            Does::Nothing => None,
+            Does::Click(b) => {
+                self.mouse(vec![Out::Down(b), Out::Up(b)]);
+                None
+            }
+            Does::Tool(tool) => self.use_tool(tool, gesture),
+        }
+    }
+
+    /// The same as tapping this button on the action bar, which may not even be there.
+    fn use_tool(&mut self, tool: u8, by: Gesture) -> Option<Command> {
+        let key = &TOOLS[tool as usize].1;
+        self.say(key.name);
+        match key.action {
+            Action::Control(c) => return self.control(c),
+            Action::Select => {
+                self.typing.forget();
+                self.set_select(!self.select);
+            }
+            Action::Chord(keys) => {
+                self.typing.forget();
+                if self.select {
+                    self.set_select(false);
+                }
+                // Left and right take turns the other way round.
+                let back = by == Gesture::ThreeLeft && keys == [vk::MENU, vk::TAB];
+                self.chord(if back { &[vk::MENU, vk::SHIFT, vk::TAB] } else { keys });
+            }
+            Action::Key(code) => {
+                if !(vk::VOLUME_MUTE..=vk::MEDIA_PLAY).contains(&code) {
+                    self.typing.forget();
+                }
+                self.tap(code);
+            }
+            Action::Mod(_) => {}
+        }
+        None
+    }
+
+    /// Shows the name of a button on the action bar for a moment.
+    fn say(&mut self, name: &'static str) {
+        self.caption = Some(name);
+        self.caption_new = true;
     }
 
     /// All screens together, and this window.
@@ -499,7 +594,7 @@ impl App {
         if self.fx.leaving() || self.type_out.take().is_some() {
             return None;
         }
-        if self.page_open() || (self.clips_open() && self.layout.side.is_some_and(|r| r.contains(x, y))) {
+        if self.page_open() || (self.beside_open() && self.layout.side.is_some_and(|r| r.contains(x, y))) {
             let touch = self.page_down(x, y)?;
             let grip = touch.target.is_none() && self.layout.hit(x, y) == Some(Target::Grip);
             let nudges = matches!(touch.target, Some(page::PageTarget::Panel(bramble::panel::PanelTarget::Nudge(..))));
@@ -582,13 +677,22 @@ impl App {
             _ => key.action,
         };
         self.fx.press(index, x, y, self.started.elapsed().as_secs_f64() * 1000.0);
-        self.caption = (placed.zone == Zone::Bar && !key.name.is_empty()).then_some(key.name);
+        self.caption = None;
+        if placed.zone == Zone::Bar && !key.name.is_empty() {
+            self.say(key.name);
+        }
         if let Action::Key(code @ vk::VOLUME_MUTE..=vk::MEDIA_PLAY) = action {
             // Nothing to do with what is being typed or selected.
             let shift = self.press(code);
             self.fingers.push((id, Held::Key { index, code, shift }));
             self.repeating = repeats(action).then_some(id);
             return self.repeating.map(|_| Command::StartRepeat(self.settings.repeat_delay_ms()));
+        }
+        if self.drafting() && !matches!(action, Action::Mod(_) | Action::Control(_)) {
+            let command = self.draft_key(&key, action);
+            self.fingers.push((id, Held::Draft { index, action }));
+            self.repeating = (repeats(action) && command.is_none()).then_some(id);
+            return command.or(self.repeating.map(|_| Command::StartRepeat(self.settings.repeat_delay_ms())));
         }
         self.flush_spaces();
         let held = match action {
@@ -643,7 +747,9 @@ impl App {
             Held::Pad => {
                 self.fx.trace(x, y, now);
                 let outs = self.pad.motion(id, x, y, time);
+                let command = self.gesture(&outs);
                 self.mouse(outs);
+                return command;
             }
             Held::Others { popup, .. } => _ = popup.slide(x, y),
             Held::Wheel { part: WheelPart::Track, y: at } => {
@@ -682,7 +788,7 @@ impl App {
         if self.repeating == Some(id) {
             self.repeating = None;
         }
-        if let Held::Key { index, .. } | Held::Space { index, .. } | Held::Done { index, .. } | Held::Others { index, .. } | Held::Mod { index, .. } | Held::Control { index, .. } = &held {
+        if let Held::Key { index, .. } | Held::Space { index, .. } | Held::Done { index, .. } | Held::Others { index, .. } | Held::Mod { index, .. } | Held::Control { index, .. } | Held::Draft { index, .. } = &held {
             let now = self.now();
             self.fx.release(*index, now);
         }
@@ -719,9 +825,11 @@ impl App {
             Held::Page(touch) => return self.page_up(touch, x, y, cancelled),
             Held::Pad => {
                 let outs = if cancelled { self.pad.cancel() } else { self.pad.up(id, time) };
+                let command = self.gesture(&outs);
                 self.mouse(outs);
                 self.show_pointer();
                 self.end_scroll();
+                return command;
             }
             Held::Wheel { part, .. } => {
                 if part == WheelPart::Track && !cancelled {
@@ -739,10 +847,11 @@ impl App {
     }
 
     fn control(&mut self, c: Control) -> Option<Command> {
-        if self.clips_open() && matches!(c, Control::Clipboard | Control::Trackpad | Control::Mode(_)) {
+        let open = self.beside_open().then_some(if self.clips_open() { Control::Clipboard } else { Control::Commands });
+        if open.is_some() && matches!(c, Control::Clipboard | Control::Commands | Control::Trackpad | Control::Mode(_)) {
             self.close_page();
             let back = c == Control::Trackpad && self.shown().on(Item::Trackpad);
-            if c == Control::Clipboard || back {
+            if Some(c) == open || back {
                 return Some(Command::Swap);
             }
         }
@@ -751,6 +860,8 @@ impl App {
             Control::Mode(m) => return Some(Command::SetMode(m)),
             Control::Trackpad if self.pad_away => self.pad_back = true,
             Control::Trackpad if self.pad_back => self.pad_back = false,
+            // The setup for this program stays as it is; this is for now.
+            Control::Trackpad if self.settings.pad_for(self.suited).is_some() => self.pad_asked = Some(!self.wants_pad()),
             Control::Trackpad => {
                 let on = self.settings.on(Item::Trackpad);
                 self.settings.set(Item::Trackpad, !on as i32);
@@ -763,7 +874,11 @@ impl App {
             }
             Control::Clipboard => {
                 self.chord(&[vk::LWIN, b'V' as u16]);
-                return None;
+                return open.map(|_| Command::Swap);
+            }
+            Control::Commands => {
+                self.open_commands();
+                return Some(Command::Swap);
             }
         }
         Some(Command::Arrange)
@@ -777,6 +892,12 @@ impl App {
             self.fingers.retain(|(i, _)| *i != id);
             self.fingers.push((id, Held::Page(touch)));
             return again;
+        }
+        let draft = |(i, h): &(u32, Held)| if let Held::Draft { index, action } = h && *i == id { Some((*index, *action)) } else { None };
+        if let Some((index, action)) = self.fingers.iter().find_map(draft) {
+            let key = self.layout.keys[index].key;
+            self.draft_key(&key, action);
+            return self.drafting();
         }
         if self.show_others(id) {
             return false;
@@ -918,6 +1039,7 @@ impl App {
             caps: self.caps,
             select: self.select,
             clips: self.clips_open(),
+            commands: self.beside_open() && !self.clips_open(),
             contacts: &contacts,
             pad_left: button(Button::Left),
             pad_right: button(Button::Right),
