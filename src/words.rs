@@ -205,7 +205,8 @@ impl Words {
 
     /// The word to put in place of a finished one, if it is clearly a typo.
     /// `known`: whether the Windows dictionary accepts what was typed.
-    pub fn fix(&self, taps: &[Tap], known: bool, extra: &[String]) -> Option<String> {
+    /// `caution`: 1 is normal, more needs more certainty.
+    pub fn fix(&self, taps: &[Tap], known: bool, extra: &[String], caution: f32) -> Option<String> {
         let typed: String = taps.iter().map(|t| t.ch).collect();
         if typed == "i" && !taps[0].upper {
             return Some("I".into());
@@ -216,8 +217,8 @@ impl Words {
         let mut ranked = self.ranked(taps, extra, Want::Finished).into_iter();
         let best = ranked.next()?;
         // Short words have many neighbours, so they need to be closer.
-        let limit = (1.1 * taps.len() as f32).min(9.0);
-        let clear = ranked.next().is_none_or(|second| second.total - best.total > 0.45);
+        let limit = (1.1 * taps.len() as f32).min(9.0) / caution;
+        let clear = ranked.next().is_none_or(|second| second.total - best.total > 0.45 * caution);
         (best.taps <= limit && clear).then(|| like_typed(&best.text, taps))
     }
 
@@ -326,7 +327,7 @@ mod tests {
     use crate::settings::Settings;
 
     fn keyboard() -> Layout {
-        Layout::new(&Settings::default(), false, 1600.0, 520.0, 1.25)
+        Layout::new(&Settings::default(), false, 1600.0, 520.0, 1600.0, 1.25)
     }
 
     /// Taps on the middle of each key.
@@ -346,7 +347,7 @@ mod tests {
         let taps = typed(text);
         let words = Words::new("");
         assert!(is_wordlike(&taps), "{text}");
-        words.fix(&taps, false, &[]).unwrap_or(text.into())
+        words.fix(&taps, false, &[], 1.0).unwrap_or(text.into())
     }
 
     #[test]
@@ -378,7 +379,7 @@ mod tests {
         for word in ["glass", "the", "from", "nginx", "kubectl", "xqzv", "Nabu", "lol"] {
             assert_eq!(fixed(word), word);
         }
-        assert_eq!(Words::new("").fix(&typed("tge"), true, &[]), None, "the Windows dictionary has a say");
+        assert_eq!(Words::new("").fix(&typed("tge"), true, &[], 1.0), None, "the Windows dictionary has a say");
     }
 
     #[test]
@@ -394,7 +395,7 @@ mod tests {
     #[test]
     fn uses_words_from_the_windows_dictionary() {
         let taps = typed("photosynthesiz");
-        assert_eq!(Words::new("").fix(&taps, false, &["photosynthesis".into()]).as_deref(), Some("photosynthesis"));
+        assert_eq!(Words::new("").fix(&taps, false, &["photosynthesis".into()], 1.0).as_deref(), Some("photosynthesis"));
     }
 
     #[test]
@@ -408,8 +409,8 @@ mod tests {
         assert!(!w.save_text().contains("nabi"), "and is not written down");
         w.learn("nabi", false);
         assert!(w.knows("nabi"));
-        assert_eq!(w.fix(&taps, false, &[]), None);
-        assert_eq!(w.fix(&typed("nabo"), false, &[]).as_deref(), Some("nabi"), "learned words are used as well");
+        assert_eq!(w.fix(&taps, false, &[], 1.0), None);
+        assert_eq!(w.fix(&typed("nabo"), false, &[], 1.0).as_deref(), Some("nabi"), "learned words are used as well");
         let again = Words::new(&w.save_text());
         assert!(again.knows("nabi"));
     }
@@ -417,9 +418,9 @@ mod tests {
     #[test]
     fn insisting_once_is_enough() {
         let mut w = Words::new("");
-        assert!(w.fix(&typed("teh"), false, &[]).is_some());
+        assert!(w.fix(&typed("teh"), false, &[], 1.0).is_some());
         w.learn("teh", true);
-        assert_eq!(w.fix(&typed("teh"), false, &[]), None);
+        assert_eq!(w.fix(&typed("teh"), false, &[], 1.0), None);
     }
 
     #[test]
@@ -485,7 +486,7 @@ mod tests {
                 }
                 let mut got: String = taps.iter().map(|t| t.ch).collect();
                 if help && is_wordlike(&taps) {
-                    got = words.fix(&taps, false, &[]).unwrap_or(got);
+                    got = words.fix(&taps, false, &[], 1.0).unwrap_or(got);
                 }
                 wrong += (got != word) as usize;
             }

@@ -5,6 +5,7 @@ use bramble::mods::Mod;
 use bramble::trackpad::{Button, Out};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const PRESS: bool = true;
@@ -120,8 +121,33 @@ impl Batch {
             Out::Up(Button::Left) => self.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0),
             Out::Down(Button::Right) => self.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0),
             Out::Up(Button::Right) => self.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0),
+            Out::Back | Out::Forward => {
+                let which = if out == Out::Back { XBUTTON1 } else { XBUTTON2 };
+                self.mouse_event(MOUSEEVENTF_XDOWN, 0, 0, which as i32);
+                self.mouse_event(MOUSEEVENTF_XUP, 0, 0, which as i32);
+            }
         }
         self
+    }
+
+    /// Types one character with real keys if the keyboard layout has it. Consoles in a web
+    /// page and remote control windows often understand nothing else.
+    pub fn character(&mut self, c: char) -> &mut Self {
+        let mut units = [0; 2];
+        let known = match c {
+            '\n' => Some((vk::RETURN, false)),
+            '\t' => Some((vk::TAB, false)),
+            _ => match (c.encode_utf16(&mut units).len(), unsafe { VkKeyScanW(units[0]) }) {
+                // The high byte says what else to hold; more than Shift is not worth the trouble.
+                (1, code) if (0..0x200).contains(&code) => Some((code as u16 & 0xFF, code & 0x100 != 0)),
+                _ => None,
+            },
+        };
+        match known {
+            Some((code, true)) => self.chord(&[vk::SHIFT, code]),
+            Some((code, false)) => self.chord(&[code]),
+            None => self.replace(0, c.encode_utf8(&mut [0; 4])),
+        }
     }
 
     pub fn send(&mut self) {
@@ -160,4 +186,22 @@ pub fn last_input() -> u32 {
 pub fn using_touch() -> bool {
     let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
     unsafe { GetCursorInfo(&mut info).is_ok() && info.flags.0 & CURSOR_SHOWING.0 == 0 }
+}
+
+/// Makes Windows hide the pointer by touching the screen for a moment. Moving a mouse or the
+/// trackpad brings it back, as after any other touch. `at` must be on a window of ours, which
+/// has to ignore it.
+pub fn touch(at: POINT) {
+    let contact = |flags| POINTER_TOUCH_INFO {
+        pointerInfo: POINTER_INFO { pointerType: PT_TOUCH, pointerId: 0, ptPixelLocation: at, pointerFlags: flags, ..Default::default() },
+        touchFlags: TOUCH_FLAG_NONE,
+        touchMask: TOUCH_MASK_CONTACTAREA,
+        rcContact: RECT { left: at.x - 1, top: at.y - 1, right: at.x + 1, bottom: at.y + 1 },
+        ..Default::default()
+    };
+    let _ = unsafe {
+        InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE)
+            .and_then(|_| InjectTouchInput(&[contact(POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)]))
+            .and_then(|_| InjectTouchInput(&[contact(POINTER_FLAG_UP)]))
+    };
 }

@@ -6,19 +6,26 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::layout::{Action, Control, Layout, Mode, Pad, PlacedKey, Rect, WIN_LOGO, Zone, vk};
+use crate::layout::{Action, Control, Layout, Mode, Pad, PlacedKey, Rect, WIN_LOGO, Wheel, WheelPart, Zone, vk};
 use crate::mods::{Latch, Mod, Mods};
 use crate::motion::Fx;
-use crate::panel::{Button, Panel, PanelTarget};
+use crate::clips::Pixels;
+use crate::hold::Popup;
 use crate::settings::{Item, Settings};
-use crate::theme::{ACCENTS, Ink, Style, Theme, mix};
+use crate::theme::{Ink, OwnTheme, Style, Theme, mix};
+
+mod material;
+mod pages;
+pub use pages::{ClipView, LARGE};
 
 /// What the kept picture depends on besides the layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,15 +51,22 @@ pub struct Strip<'a> {
 }
 
 /// Everything that can change from frame to frame.
+#[derive(Clone, Copy)]
 pub struct Live<'a> {
     pub fx: &'a Fx,
     pub mods: &'a Mods,
     pub caps: bool,
     pub select: bool,
+    /// The clipboard is open beside the keys.
+    pub clips: bool,
     pub contacts: &'a [(f32, f32)],
     pub pad_left: bool,
     pub pad_right: bool,
     pub strip: Option<Strip<'a>>,
+    /// Other characters of a key that is held.
+    pub popup: Option<&'a Popup>,
+    /// The part of the scroll strip that is held, and where.
+    pub wheel: Option<(WheelPart, f32)>,
     /// Name of the button being pressed.
     pub caption: Option<&'a str>,
 }
@@ -76,16 +90,24 @@ enum Font {
     Word,
     /// `Word`, starting at the left instead of centred.
     Label,
+    /// Several lines, all letters equally wide, starting at the top left.
+    Code,
+    /// The same, but breaking long lines.
+    Wrapped,
 }
 
 pub struct Painter {
     pub theme: Theme,
     /// Letters are always capitals, as on a real keyboard.
     pub capitals: bool,
+    /// 1 is normal.
+    letter_size: f32,
+    /// 0 for square corners, 1 for as round as they get.
+    roundness: f32,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
-    fonts: RefCell<HashMap<(Font, u32), IDWriteTextFormat>>,
-    brushes: RefCell<Brushes>,
+    fonts: Rc<RefCell<HashMap<(Font, u32), IDWriteTextFormat>>>,
+    brushes: Rc<RefCell<Brushes>>,
 }
 
 /// Creating a brush costs far more than drawing with it, so they are kept.
@@ -94,6 +116,8 @@ pub struct Painter {
 struct Brushes {
     solid: HashMap<(u32, u32), ID2D1SolidColorBrush>,
     linear: HashMap<Vec<(u32, u32, u32)>, ID2D1LinearGradientBrush>,
+    /// Pictures from the clipboard, by whatever number the caller gives them.
+    pictures: HashMap<u64, ID2D1Bitmap>,
 }
 
 type Stops = [(f32, u32, f32)];
@@ -128,17 +152,34 @@ impl Painter {
             Ok(Self {
                 theme,
                 capitals: false,
+                letter_size: 1.0,
+                roundness: 0.45,
                 d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
                 dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
-                fonts: RefCell::default(),
-                brushes: RefCell::default(),
+                fonts: Rc::default(),
+                brushes: Rc::default(),
             })
         }
     }
 
-    pub fn use_settings(&mut self, s: &Settings) {
-        self.theme = Theme::new(s.theme(), s.accent());
+    /// `own` are the user's own themes.
+    pub fn use_settings(&mut self, s: &Settings, own: &[OwnTheme]) {
+        self.theme = s.theme(own);
         self.capitals = s.on(Item::Labels);
+        self.letter_size = s.letter_size();
+        self.roundness = s.roundness();
+    }
+
+    /// The same painter in a different theme.
+    fn dressed(&self, theme: Theme) -> Self {
+        Self {
+            theme,
+            d2d: self.d2d.clone(),
+            dwrite: self.dwrite.clone(),
+            fonts: self.fonts.clone(),
+            brushes: self.brushes.clone(),
+            ..*self
+        }
     }
 
     pub fn factory(&self) -> &ID2D1Factory {
@@ -168,6 +209,28 @@ impl Painter {
             .map(|&(position, hex, a)| D2D1_GRADIENT_STOP { position, color: color(hex, a) })
             .collect();
         unsafe { rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
+    }
+
+    /// A picture on the GPU, kept until `forget_pictures`.
+    fn picture(&self, rt: &ID2D1RenderTarget, number: u64, p: &Pixels) -> Result<ID2D1Bitmap> {
+        let kept = &mut self.brushes.borrow_mut().pictures;
+        if let Some(b) = kept.get(&number) {
+            return Ok(b.clone());
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: p.width, height: p.height };
+        let b = unsafe { rt.CreateBitmap(size, Some(p.data.as_ptr().cast()), p.width * 4, &props)? };
+        kept.insert(number, b.clone());
+        Ok(b)
+    }
+
+    /// Lets go of the pictures that `keep` does not want any more.
+    pub fn forget_pictures(&self, keep: impl Fn(u64) -> bool) {
+        self.brushes.borrow_mut().pictures.retain(|n, _| keep(*n));
     }
 
     fn linear(&self, rt: &ID2D1RenderTarget, from: Vector2, to: Vector2, stops: &Stops) -> Result<ID2D1LinearGradientBrush> {
@@ -215,15 +278,17 @@ impl Painter {
         let (family, weight): (PCWSTR, _) = match font {
             Font::Icon => (w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL),
             Font::Letter => (w!("Segoe UI Variable Display"), DWRITE_FONT_WEIGHT_NORMAL),
+            Font::Code | Font::Wrapped => (w!("Cascadia Mono"), DWRITE_FONT_WEIGHT_NORMAL),
             _ => (w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_MEDIUM),
         };
         let normal = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
         unsafe {
             let f = self.dwrite.CreateTextFormat(family, None, weight, normal.0, normal.1, size, w!("en-us"))?;
-            let side = if font == Font::Label { DWRITE_TEXT_ALIGNMENT_LEADING } else { DWRITE_TEXT_ALIGNMENT_CENTER };
-            f.SetTextAlignment(side)?;
-            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let leading = matches!(font, Font::Label | Font::Code | Font::Wrapped);
+            f.SetTextAlignment(if leading { DWRITE_TEXT_ALIGNMENT_LEADING } else { DWRITE_TEXT_ALIGNMENT_CENTER })?;
+            let top = matches!(font, Font::Code | Font::Wrapped);
+            f.SetParagraphAlignment(if top { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER })?;
+            f.SetWordWrapping(if font == Font::Wrapped { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
             fonts.insert((font, size as u32), f.clone());
             Ok(f)
         }
@@ -259,9 +324,10 @@ impl Painter {
 
     // ---- caps ------------------------------------------------------------
 
-    fn flat_cap(&self, rt: &ID2D1RenderTarget, r: Rect, fill: Ink, s: f32) -> Result<()> {
+    /// `radius` in 96-DPI units.
+    fn flat_cap(&self, rt: &ID2D1RenderTarget, r: Rect, fill: Ink, radius: f32, s: f32) -> Result<()> {
         let t = &self.theme;
-        let radius = (9.0 * s).min(r.h * 0.3);
+        let radius = (radius * s).min(r.h * 0.5).min(r.w * 0.5);
         unsafe {
             if t.shadow > 0.0 {
                 let below = Rect { y: r.y + 1.5 * s, ..r };
@@ -274,13 +340,15 @@ impl Painter {
     }
 
     /// The glossy BlackBerry cap.
-    fn sculpted_cap(&self, rt: &ID2D1RenderTarget, face: Rect, left_half: bool, pressed: bool, s: f32) -> Result<()> {
+    fn sculpted_cap(&self, rt: &ID2D1RenderTarget, face: Rect, left_half: bool, hex: u32, pressed: bool, s: f32) -> Result<()> {
         let r = Rect::new(face.x + 0.5, face.y, face.w - 1.0, face.h);
         let radius = 3.5 * s;
+        let dark = |hex, by| mix(hex, 0x000000, by);
         let body: &Stops = if pressed {
-            &[(0.0, 0x0C2A4A, 1.0), (0.5, 0x164F8C, 1.0), (1.0, 0x2C86DB, 1.0)]
+            let lit = self.theme.accent;
+            &[(0.0, dark(lit, 0.72), 1.0), (0.5, dark(lit, 0.45), 1.0), (1.0, dark(lit, 0.10), 1.0)]
         } else {
-            &[(0.0, 0x4B4D52, 1.0), (0.10, 0x35373B, 1.0), (0.50, 0x1C1D20, 1.0), (0.54, 0x111214, 1.0), (1.0, 0x050506, 1.0)]
+            &[(0.0, mix(hex, 0xFFFFFF, 0.11), 1.0), (0.10, hex, 1.0), (0.50, dark(hex, 0.47), 1.0), (0.54, dark(hex, 0.68), 1.0), (1.0, dark(hex, 0.91), 1.0)]
         };
         unsafe {
             rt.FillRoundedRectangle(&rounded(r, radius), &self.vertical(rt, r, body)?);
@@ -320,15 +388,30 @@ impl Painter {
         Ok(())
     }
 
-    fn cap(&self, rt: &ID2D1RenderTarget, face: Rect, left_half: bool, fill: Ink, down: bool, s: f32) -> Result<()> {
-        if self.theme.sculpted() { self.sculpted_cap(rt, face, left_half, down, s) } else { self.flat_cap(rt, face, fill, s) }
+    /// `rest` is its colour when not pressed; glossy caps get their own kind of pressed look.
+    #[allow(clippy::too_many_arguments)]
+    fn cap(&self, rt: &ID2D1RenderTarget, face: Rect, left_half: bool, rest: Ink, fill: Ink, down: bool, s: f32) -> Result<()> {
+        if self.theme.sculpted() {
+            return self.sculpted_cap(rt, face, left_half, rest.0, down, s);
+        }
+        self.flat_cap(rt, face, fill, self.radius(), s)
+    }
+
+    /// Of a key's corners, in 96-DPI units.
+    fn radius(&self) -> f32 {
+        28.0 * self.roundness.powf(1.4)
     }
 
     /// BlackBerry caps touch each other; the other themes leave space around them.
     fn face(&self, k: &PlacedKey, s: f32) -> Rect {
         if self.theme.sculpted() && k.zone != Zone::Bar {
             let fret = (4.0 * s).round();
-            return Rect::new(k.hit.x + 0.5, k.hit.y + fret, k.hit.w - 1.0, k.hit.h - fret);
+            // All the way to the edge of the keyboard, but not across the gap between halves.
+            let (left, right) = (k.face.x - k.hit.x, k.hit.right() - k.face.right());
+            let gap = left.min(right) * 2.5;
+            let x = if left <= gap { k.hit.x } else { k.face.x - right };
+            let to = if right <= gap { k.hit.right() } else { k.face.right() + left };
+            return Rect::new(x + 0.5, k.hit.y + fret, to - x - 1.0, k.hit.h - fret);
         }
         k.face
     }
@@ -365,16 +448,18 @@ impl Painter {
         };
         let press = step(press);
         let fill = t.pressed(rest, press);
-        if k.zone != Zone::Bar {
-            self.cap(rt, f, k.left_half, fill, press > 0.5, s)?;
+        if enter && k.zone == Zone::Keys && !t.sculpted() {
+            // Fully round, as on Google's keyboard, unless square corners are wanted.
+            self.flat_cap(rt, f, fill, if self.roundness > 0.0 { f.h } else { 0.0 }, s)?;
+        } else if k.zone != Zone::Bar {
+            self.cap(rt, f, k.left_half, if types { t.key } else { t.special }, fill, press > 0.5, s)?;
         } else if fill.1 > 0.02 {
             let radius = (12.0 * s).min(f.h * 0.4);
             unsafe { rt.FillRoundedRectangle(&rounded(f, radius), &self.solid(rt, fill.0, fill.1)?) };
         }
 
-        // Text on an accent-coloured cap is white in every theme.
         let filled = !t.sculpted() && (press > 0.4 || on || (enter && k.zone != Zone::Bar));
-        let main = if filled { 0xFFFFFF } else { t.letter };
+        let main = if filled { t.on(fill) } else { t.letter };
         self.content(rt, l, k, f, look, main, filled)?;
         if k.zone == Zone::Bar { Ok(()) } else { self.light(rt, f, s, light) }
     }
@@ -394,7 +479,7 @@ impl Painter {
         let (t, s) = (&self.theme, l.scale);
         let fn_label = look.fn_on && !k.key.fn_label.is_empty();
         let label = if fn_label { k.key.fn_label } else { k.key.label };
-        let word_size = |by: f32| by.min(f.w * 0.84 / (label.chars().count() as f32 * 0.56));
+        let word_size = |by: f32| (by * if k.zone == Zone::Keys { self.letter_size } else { 1.0 }).min(f.w * 0.84 / (label.chars().count() as f32 * 0.56));
 
         if k.zone == Zone::Bar {
             let quiet = if filled { 1.0 } else { 0.86 };
@@ -402,7 +487,8 @@ impl Painter {
                 return self.screen_icon(rt, k.key.action, f, s, (main, quiet));
             }
             let red = label == "\u{E71A}" && !filled;
-            let ink = (if red { t.locked } else { main }, quiet);
+            let media = l.media.contains(k.hit.center().0, k.hit.center().1) && !filled;
+            let ink = (if red { t.locked } else if media { t.accent_text } else { main }, if media { 1.0 } else { quiet });
             let size = if is_icon(label) { 19.0 * s } else { word_size(15.0 * s) };
             return self.label(rt, label, f, size.min(f.w * 0.5), ink);
         }
@@ -429,13 +515,22 @@ impl Painter {
         if k.key.action == Action::Key(vk::SPACE) {
             return self.space_hint(rt, f, s);
         }
+        // What a key does with Fn, where there is no key of its own for it. F1 to F12 and the
+        // rarely used ones show when Fn is on.
+        let hint = if k.key.fn_label == WIN_LOGO { "Win" } else { k.key.fn_label };
+        if l.mode != Mode::Full && !look.fn_on && (1..=4).contains(&hint.chars().count()) && !is_icon(hint) && !hint.starts_with('F') {
+            let size = (f.h * 0.22).min(13.0 * s).min(f.w * 0.5 / (hint.chars().count() as f32 * 0.6));
+            let w = size * (hint.chars().count() as f32 * 0.6 + 0.5);
+            let corner = Rect::new(f.right() - w - f.w * 0.04, f.y + f.h * 0.04, w, f.h * 0.3);
+            self.write(rt, hint, Font::Word, corner, size, (if filled { main } else { t.legend }, 0.8))?;
+        }
         let hex = if fn_label && !filled { t.accent_text } else { main };
         // With Fn on, keys without a second job step back.
         let a = if look.fn_on && !fn_label && k.key.char().is_some() { 0.38 } else { 1.0 };
         if is_icon(label) {
-            return self.label(rt, label, f, (f.h * 0.36).min(21.0 * s).min(f.w * 0.5), (hex, a));
+            return self.label(rt, label, f, ((f.h * 0.36).min(21.0 * s) * self.letter_size).min(f.w * 0.5).min(f.h * 0.5), (hex, a));
         }
-        let letter_size = (f.h * 0.42).min(f.w * 0.52).min(30.0 * s);
+        let letter_size = ((f.h * 0.42).min(f.w * 0.52).min(30.0 * s) * self.letter_size).min(f.h * 0.6).min(f.w * 0.7);
         if label.chars().count() > 1 {
             return self.label(rt, label, f, word_size(15.0 * s).min(f.h * 0.4), (hex, a));
         }
@@ -446,7 +541,7 @@ impl Painter {
             if look.shift {
                 return self.label(rt, k.key.shift, f, letter_size * 0.92, (hex, a));
             }
-            let small = (f.h * 0.24).min(15.0 * s);
+            let small = ((f.h * 0.24).min(15.0 * s) * self.letter_size).min(f.h * 0.3);
             let top = Rect::new(f.x, f.y + f.h * 0.09, f.w, f.h * 0.30);
             let low = Rect::new(f.x, f.y + f.h * 0.34, f.w, f.h * 0.60);
             self.label(rt, k.key.shift, top, small, (if filled { main } else { t.legend }, a))?;
@@ -461,7 +556,7 @@ impl Painter {
     fn light(&self, rt: &ID2D1RenderTarget, f: Rect, s: f32, light: Light) -> Result<()> {
         let bulb = self.theme.sculpted();
         let (hex, a) = match light {
-            Light::Locked => (if bulb { self.theme.locked } else { 0xFFFFFF }, 1.0),
+            Light::Locked => (if bulb { self.theme.locked } else { self.theme.on(self.theme.active()) }, 1.0),
             Light::Next if bulb => (self.theme.accent, 1.0),
             Light::Off if bulb => (0x5A1A17, 0.9),
             _ => return Ok(()),
@@ -583,21 +678,62 @@ impl Painter {
                 rt.DrawRoundedRectangle(&rounded(r.inset(0.5), radius), &self.vertical(rt, r, &fade(t.rim))?, 1.0, None);
             }
         }
+        if let Some(w) = &p.wheel {
+            self.wheel(rt, w, s)?;
+        }
         self.pad_button(rt, p, true, false, s)?;
         self.pad_button(rt, p, false, false, s)
+    }
+
+    /// The scroll strip: an arrow at each end, and a grip in the middle.
+    fn wheel(&self, rt: &ID2D1RenderTarget, w: &Wheel, s: f32) -> Result<()> {
+        let t = &self.theme;
+        let radius = w.face.w / 2.0;
+        let fill = if t.sculpted() { (0x1C1D20, 1.0) } else { t.special };
+        unsafe {
+            rt.FillRoundedRectangle(&rounded(w.face, radius), &self.solid(rt, fill.0, fill.1)?);
+            rt.DrawRoundedRectangle(&rounded(w.face.inset(0.5), radius), &self.vertical(rt, w.face, &fade(t.rim))?, 1.0, None);
+        }
+        for (r, icon) in [(w.up, "\u{E70E}"), (w.down, "\u{E70D}")] {
+            self.write(rt, icon, Font::Icon, r, 11.0 * s, (t.letter, 0.85))?;
+        }
+        let (cx, cy) = w.face.center();
+        for i in [-1.0, 0.0, 1.0] {
+            let line = Rect::new((cx - 5.0 * s).round(), (cy + i * 5.0 * s - s * 0.8).round(), (10.0 * s).round(), (1.6 * s).round());
+            self.fill(rt, line, s, (t.legend, 0.7))?;
+        }
+        Ok(())
+    }
+
+    fn wheel_live(&self, rt: &ID2D1RenderTarget, w: &Wheel, part: WheelPart, y: f32, s: f32) -> Result<()> {
+        let t = &self.theme;
+        let fill = (t.accent, 1.0);
+        let end = |r: Rect, icon: &str| {
+            self.fill(rt, r.inset(2.0 * s), r.w / 2.0, fill)?;
+            self.write(rt, icon, Font::Icon, r, 11.0 * s, (t.on(fill), 1.0))
+        };
+        match part {
+            WheelPart::Up => end(w.up, "\u{E70E}"),
+            WheelPart::Down => end(w.down, "\u{E70D}"),
+            WheelPart::Track => {
+                let h = 56.0 * s;
+                let y = (y - h / 2.0).clamp(w.face.y + 2.0 * s, w.face.bottom() - h - 2.0 * s);
+                self.fill(rt, Rect::new(w.face.x + 2.0 * s, y, w.face.w - 4.0 * s, h), w.face.w / 2.0, fill)
+            }
+        }
     }
 
     fn pad_button(&self, rt: &ID2D1RenderTarget, p: &Pad, left: bool, down: bool, s: f32) -> Result<()> {
         let r = if left { p.left } else { p.right };
         let fill = self.theme.pressed(self.theme.key, if down { 1.0 } else { 0.0 });
-        self.cap(rt, r, left, fill, down, s)?;
+        self.cap(rt, r, left, self.theme.key, fill, down, s)?;
         // A mouse with the matching button filled in.
         let h = (r.h * 0.40).clamp(16.0 * s, 26.0 * s);
         let w = h * 0.68;
         let (cx, cy) = r.center();
         let m = Rect::new((cx - w / 2.0).round(), (cy - h / 2.0).round(), w, h);
         unsafe {
-            let ink = self.solid(rt, if down { 0xFFFFFF } else { self.theme.letter }, 0.8)?;
+            let ink = self.solid(rt, if down { self.theme.on_accent } else { self.theme.letter }, 0.8)?;
             let half = Rect::new(if left { m.x } else { m.x + w / 2.0 }, m.y, w / 2.0, h * 0.42);
             rt.PushAxisAlignedClip(&rectf(half), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.FillRoundedRectangle(&rounded(m, w / 2.0), &ink);
@@ -622,6 +758,7 @@ impl Painter {
             Action::Control(Control::Mode(m)) => lit(m == l.mode),
             Action::Control(Control::Trackpad) => lit(l.pad.is_some()),
             Action::Control(Control::Navigate) => lit(l.nav),
+            Action::Control(Control::Clipboard) => lit(live.clips),
             _ => Light::None,
         }
     }
@@ -729,12 +866,47 @@ impl Painter {
             self.strip(rt, l, strip)?;
         }
         if let Some(name) = live.caption.filter(|_| live.strip.is_none()) {
-            self.write(rt, name, Font::Word, l.caption, 14.0 * l.scale, (self.theme.legend, 1.0))?;
+            // Names of songs can be long.
+            let (room, size) = (l.caption.inset(8.0 * l.scale), 14.0 * l.scale);
+            let most = (room.w / (size * 0.56)) as usize;
+            if name.chars().count() <= most {
+                self.write(rt, name, Font::Word, room, size, (self.theme.legend, 1.0))?;
+            } else if most >= 8 {
+                let short: String = name.chars().take(most - 1).collect();
+                self.write(rt, &format!("{}\u{2026}", short.trim_end()), Font::Word, room, size, (self.theme.legend, 1.0))?;
+            }
         }
         if let Some(p) = &l.pad {
             self.pad_live(rt, l, p, live)?;
         }
-        self.ripples(rt, l, fx)
+        self.ripples(rt, l, fx)?;
+        live.popup.map_or(Ok(()), |p| self.popup(rt, p, l.scale))
+    }
+
+    /// Floats above everything else, with the chosen character filled.
+    fn popup(&self, rt: &ID2D1RenderTarget, p: &Popup, s: f32) -> Result<()> {
+        let t = &self.theme;
+        let all = p.bounds();
+        let radius = 16.0 * s;
+        for (by, a) in [(5.0, 0.10), (3.0, 0.14), (1.0, 0.18)] {
+            let shadow = Rect { y: all.y + 2.0 * s, ..all }.inset(-by * s);
+            self.fill(rt, shadow, radius + by * s, (0x000000, a))?;
+        }
+        // Solid, also in the themes one can see through.
+        let dark = t.letter & 0xFF00 > 0x8000;
+        let sheet = (if dark { mix(t.background.0, t.letter, 0.14) } else { mix(t.background.0, 0xFFFFFF, 0.9) }, 1.0);
+        self.fill(rt, all, radius, sheet)?;
+        self.stroke(rt, all, radius, t.outline(), 1.0 * s)?;
+        for (i, (c, r)) in p.cells.iter().enumerate() {
+            let chosen = p.chosen == Some(i);
+            let fill = t.accent_ink();
+            if chosen {
+                self.fill(rt, r.inset(5.0 * s), 12.0 * s, fill)?;
+            }
+            let hex = if chosen { t.on(fill) } else { t.on(sheet) };
+            self.write(rt, c.encode_utf8(&mut [0; 4]), Font::Word, *r, 25.0 * s, (hex, 1.0))?;
+        }
+        Ok(())
     }
 
     fn pad_live(&self, rt: &ID2D1RenderTarget, l: &Layout, p: &Pad, live: &Live) -> Result<()> {
@@ -742,6 +914,9 @@ impl Painter {
             if down {
                 self.pad_button(rt, p, left, true, l.scale)?;
             }
+        }
+        if let Some((w, (part, y))) = p.wheel.as_ref().zip(live.wheel) {
+            self.wheel_live(rt, w, part, y, l.scale)?;
         }
         let hex = mix(self.theme.accent, 0xFFFFFF, 0.25);
         unsafe {
@@ -785,96 +960,12 @@ impl Painter {
             if fill.1 > 0.0 {
                 unsafe { rt.FillRoundedRectangle(&rounded(pill, pill.h / 2.0), &self.solid(rt, fill.0, fill.1)?) };
             }
-            let hex = if fill.1 > 0.0 { 0xFFFFFF } else { t.letter };
+            let hex = if fill.1 > 0.0 { t.on(fill) } else { t.letter };
             let size = (18.0 * s).min(pill.w * 0.9 / (word.chars().count().max(1) as f32 * 0.56));
             self.write(rt, word, Font::Word, pill, size, (hex, 1.0))?;
             if i > 0 && !marked && strip.marked != Some(i - 1) {
                 let line = Rect::new(r.x, r.y + r.h * 0.32, 1.0, r.h * 0.36);
                 unsafe { rt.FillRectangle(&rectf(line), &self.solid(rt, t.legend, 0.4)?) };
-            }
-        }
-        Ok(())
-    }
-
-    // ---- settings screen -------------------------------------------------
-
-    pub fn paint_panel(&self, rt: &ID2D1RenderTarget, p: &Panel, settings: &Settings, pressed: Option<PanelTarget>, status: Option<&str>) -> Result<()> {
-        let (t, s) = (&self.theme, p.scale);
-        let pill = |r: Rect, fill: Ink| -> Result<()> {
-            unsafe { rt.FillRoundedRectangle(&rounded(r, r.h.min(40.0 * s) / 2.0), &self.solid(rt, fill.0, fill.1)?) };
-            Ok(())
-        };
-        let on = t.accent_ink();
-        for (tab, r) in &p.tabs {
-            let current = *tab == p.tab;
-            if current || pressed == Some(PanelTarget::Tab(*tab)) {
-                pill(*r, if current { on } else { t.special })?;
-            }
-            let ink = if current { (0xFFFFFF, 1.0) } else { (t.letter, 0.85) };
-            self.write(rt, tab.title(), Font::Word, *r, 15.0 * s, ink)?;
-        }
-        pill(p.close, if pressed == Some(PanelTarget::Close) { on } else { t.special })?;
-        self.write(rt, "\u{E8BB}", Font::Icon, p.close, 14.0 * s, (t.letter, 1.0))?;
-
-        let card = |r: Rect, fill: Ink| -> Result<()> {
-            unsafe { rt.FillRoundedRectangle(&rounded(r, 12.0 * s), &self.solid(rt, fill.0, fill.1)?) };
-            Ok(())
-        };
-        for row in &p.rows {
-            card(row.card, t.special)?;
-            let spec = row.item.spec();
-            let size = (15.0 * s).min(row.title.w / (spec.title.chars().count() as f32 * 0.52));
-            self.write(rt, spec.title, Font::Label, row.title, size, (t.letter, 1.0))?;
-            let chosen = settings.get(row.item);
-            if let Some(r) = row.switch {
-                self.switch(rt, r, chosen == 1)?;
-            }
-            for (i, r) in row.choices.iter().enumerate() {
-                let current = i == chosen;
-                let inner = Rect::new(r.x + 2.0 * s, r.y + (r.h - r.h.min(38.0 * s)) / 2.0, r.w - 4.0 * s, r.h.min(38.0 * s));
-                if row.item == Item::Accent {
-                    self.swatch(rt, inner, ACCENTS[i], current, s)?;
-                    continue;
-                }
-                let touched = pressed == Some(PanelTarget::Choose(row.item, i));
-                if current || touched {
-                    pill(inner, if current { on } else { t.key })?;
-                }
-                let text = spec.options[i];
-                let size = (14.0 * s).min(inner.w * 0.88 / (text.chars().count() as f32 * 0.54));
-                let ink = if current { (0xFFFFFF, 1.0) } else { (t.letter, 0.8) };
-                self.write(rt, text, Font::Word, inner, size, ink)?;
-            }
-        }
-        for (b, r) in &p.buttons {
-            card(*r, if pressed == Some(PanelTarget::Button(*b)) { on } else { t.special })?;
-            let done = status.filter(|_| *b == Button::Forget);
-            self.write(rt, done.unwrap_or(b.title()), Font::Word, *r, 15.0 * s, (t.accent_text, 1.0))?;
-        }
-        Ok(())
-    }
-
-    fn switch(&self, rt: &ID2D1RenderTarget, r: Rect, on: bool) -> Result<()> {
-        let t = &self.theme;
-        let fill = if on { t.accent_ink() } else { (t.legend, 0.45) };
-        let knob = r.h / 2.0 - r.h * 0.12;
-        let x = if on { r.right() - r.h / 2.0 } else { r.x + r.h / 2.0 };
-        unsafe {
-            rt.FillRoundedRectangle(&rounded(r, r.h / 2.0), &self.solid(rt, fill.0, fill.1)?);
-            let e = D2D1_ELLIPSE { point: v(x, r.center().1), radiusX: knob, radiusY: knob };
-            rt.FillEllipse(&e, &self.solid(rt, 0xFFFFFF, 1.0)?);
-        }
-        Ok(())
-    }
-
-    fn swatch(&self, rt: &ID2D1RenderTarget, r: Rect, hex: u32, chosen: bool, s: f32) -> Result<()> {
-        let (x, y) = r.center();
-        let radius = (r.h.min(r.w) / 2.0 - 4.0 * s).min(14.0 * s);
-        let circle = |radius: f32| D2D1_ELLIPSE { point: v(x, y), radiusX: radius, radiusY: radius };
-        unsafe {
-            rt.FillEllipse(&circle(radius), &self.solid(rt, hex, 1.0)?);
-            if chosen {
-                rt.DrawEllipse(&circle(radius + 3.0 * s), &self.solid(rt, self.theme.letter, 1.0)?, 2.0 * s, None);
             }
         }
         Ok(())

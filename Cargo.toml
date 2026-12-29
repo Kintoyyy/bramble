@@ -1,7 +1,10 @@
 [package]
 name = "bramble"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+authors = ["Kintoyyy"]
+license = "MIT"
+repository = "https://github.com/Kintoyyy/bramble"
 description = "Touch keyboard and trackpad for Windows 11 tablets that takes the place of the built-in one"
 
 [dependencies]
@@ -14,6 +17,9 @@ features = [
     "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
+    "Foundation",
+    "Media",
+    "Media_Control",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
@@ -28,9 +34,11 @@ features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Recovery",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_TaskScheduler",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
@@ -41,6 +49,11 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# For the live test, which pretends to be a music player.
+[dev-dependencies.windows]
+version = "0.62"
+features = ["Win32_System_WinRT", "Win32_System_WinRT_Media"]
 
 [profile.release]
 lto = true

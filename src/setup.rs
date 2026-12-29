@@ -16,7 +16,6 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
 
-const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const TOUCH_KEYBOARD: PCWSTR = w!(r"Software\Microsoft\TabletTip\1.7");
 
 fn home() -> Option<PathBuf> {
@@ -91,22 +90,25 @@ fn start_menu(exe: &std::path::Path) -> Result<()> {
     }
 }
 
-/// Makes Windows match the settings. `running` is false when Bramble is about to exit, so that
-/// the tablet is never left without any keyboard.
-pub fn apply(s: &Settings, running: bool) {
+/// Makes Windows match the settings.
+pub fn apply(s: &Settings) {
+    touch_keyboard(s, true);
+    if in_charge()
+        && is_home()
+        && let Some(home) = home()
+    {
+        crate::autostart::set(s.on(Item::Autostart), &home);
+        if !s.on(Item::Pill) {
+            crate::tray::keep_in_sight();
+        }
+    }
+}
+
+/// Switches Windows' own keyboard off or on. `running` is false when Bramble is about to exit,
+/// so that the tablet is never left without any keyboard.
+pub fn touch_keyboard(s: &Settings, running: bool) {
     if !in_charge() || !is_home() {
         return;
-    }
-    if let Some(home) = home() {
-        let command = HSTRING::from(format!("\"{}\" --startup", home.display()));
-        unsafe {
-            if s.on(Item::Autostart) {
-                let bytes = (command.len() as u32 + 1) * 2;
-                let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("Bramble"), REG_SZ.0, Some(command.as_ptr().cast()), bytes);
-            } else {
-                let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Bramble"));
-            }
-        }
     }
     // 1 is Windows' own "When no keyboard attached", 0 is "Never".
     let pops_up = !(running && s.on(Item::Replace)) as u32;

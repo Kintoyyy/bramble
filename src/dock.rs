@@ -168,6 +168,25 @@ fn windows(keep: fn(HWND) -> bool) -> Vec<HWND> {
     search.found
 }
 
+fn class_of(w: HWND) -> String {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetClassNameW(w, &mut name) } as usize;
+    String::from_utf16_lossy(&name[..n])
+}
+
+/// Whether the taskbar, or the box with the icons that do not fit on it, has focus.
+pub fn on_taskbar() -> bool {
+    const TASKBAR: [&str; 4] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"];
+    TASKBAR.contains(&&class_of(unsafe { GetForegroundWindow() })[..])
+}
+
+/// Whether some program has a menu open.
+pub fn in_menu() -> bool {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    let open = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+    unsafe { GetGUIThreadInfo(0, &mut info).is_ok() && info.flags.0 & open.0 != 0 }
+}
+
 pub fn focus_top_app() {
     // The caption check skips the taskbar and the desktop.
     let has_caption = |w: &HWND| unsafe { WINDOW_STYLE(GetWindowLongPtrW(*w, GWL_STYLE) as u32).contains(WS_CAPTION) };

@@ -1,27 +1,37 @@
 //! Keyboard state: what each finger is doing and what that sends.
 //! Window changes are returned as `Command`s so they run without `App` borrowed.
 
-use crate::helper::Helper;
+use crate::clipboard::Clipboard;
+use crate::helper::{Helper, Kind};
 use crate::input::{self, Batch, PRESS, RELEASE, caps_lock_on};
+use crate::media::{Song, Watcher};
 use crate::typing::{Edit, Typing};
-use bramble::layout::{Action, Control, Key, Layout, Mode, Rect, Target, Zone, is_navigation, repeats, vk};
+use bramble::clips::{Clips, Pixels};
+use bramble::hold::{Popup, others};
+use bramble::layout::{Action, Control, Key, Layout, Mode, Rect, Target, WheelPart, Zone, is_navigation, repeats, vk};
 use bramble::mods::{Mod, Mods};
 use bramble::motion::Fx;
-use bramble::panel::{Button as PanelButton, Panel, PanelTarget};
-use bramble::render::{Live, Look, Painter, Strip};
+use bramble::pointer::{Area, Fence};
+use bramble::render::{LARGE, Live, Look, Painter, Strip};
 use bramble::settings::{Item, Settings, Tab};
 use bramble::slide::Slide;
-use bramble::theme::{Style, Theme};
+use bramble::theme::{OwnTheme, Style};
 use bramble::trackpad::{Button, Out, Trackpad};
 use bramble::wallpaper::{Blurred, SHRINK};
 use bramble::words::Tap;
+use page::{Page, Touch, TypeOut};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::Result;
 
-pub const REPEAT_MS: u32 = 33;
+mod page;
+
+/// How far to push the pointer against the keyboard to get it to the other side.
+const ACROSS: f32 = 90.0;
+/// An arrow of the scroll strip that is held this long keeps going.
+const GLIDE_AFTER_MS: u32 = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -29,6 +39,8 @@ pub enum Command {
     SetMode(Mode),
     /// The settings or the page changed in a way that moves things around.
     Arrange,
+    /// The clipboard and the trackpad change places; the keys stay calm.
+    Swap,
     /// The settings changed how things look or what Windows should do.
     Refresh,
     /// Put the window's top-left corner here (screen pixels).
@@ -36,6 +48,11 @@ pub enum Command {
     /// New size of the mini keyboard in pixels.
     Resize(i32, i32),
     StartRepeat(u32),
+    /// Text from the clipboard is waiting to be typed out.
+    TypeOut,
+    /// Show the folder with the user's own themes.
+    ThemeFolder,
+    Website,
 }
 
 enum Held {
@@ -48,16 +65,22 @@ enum Held {
     Mod { index: usize, which: Mod },
     Control { index: usize, which: Control },
     Suggestion(usize),
-    Panel(PanelTarget),
+    Page(Touch),
     Grip { dx: i32, dy: i32 },
     /// Distance from the finger to the corner being dragged.
     Resize { dx: f32, dy: f32 },
     Pad,
     PadButton(Button),
+    /// Held so long that its other characters came up. It has typed its own already.
+    Others { index: usize, popup: Popup },
+    /// The thumb on the scroll strip, and which part of it is held.
+    Wheel { part: WheelPart, y: f32 },
 }
 
 pub struct App {
     pub settings: Settings,
+    /// The user's own themes.
+    own: Vec<OwnTheme>,
     pub visible: bool,
     /// Something was dragged and is not saved yet.
     pub unsaved: bool,
@@ -65,16 +88,39 @@ pub struct App {
     pub typing: Typing,
     /// Name of the button that was just pressed.
     pub caption: Option<&'static str>,
+    /// Watches for things that play, if the settings want that.
+    pub watcher: Option<Watcher>,
+    /// What it said last, and the name of what is playing.
+    heard: Option<Song>,
+    song: String,
     pub painter: Painter,
     layout: Layout,
     nav: bool,
-    panel: Option<Panel>,
+    page: Option<Page>,
     /// Shown in place of a button's title once it has done its job.
     status: Option<&'static str>,
     mods: Mods,
     pad: Trackpad,
     /// Where the trackpad has put the pointer.
     pointer: (i32, i32),
+    fence: Fence,
+    /// The trackpad was used, so the pointer has to go again some time.
+    pub pad_used: bool,
+    /// The trackpad has made way because a text box is selected.
+    pad_away: bool,
+    /// It opened because of a tap on a text box, so it may close by itself too.
+    pub opened_itself: bool,
+    /// It was asked back for this text box.
+    pad_back: bool,
+    pub clipboard: Option<Clipboard>,
+    pub clips: Clips,
+    /// The picture that is open on the clipboard page.
+    large: Option<(u64, Pixels)>,
+    type_out: Option<TypeOut>,
+    /// Top-left corner of the window on screen.
+    pub origin: (i32, i32),
+    /// Short side of the screen in pixels.
+    pub short: f32,
     select: bool,
     caps: bool,
     fingers: Vec<(u32, Held)>,
@@ -91,23 +137,38 @@ pub struct App {
 
 impl App {
     pub fn new(settings: Settings, helper: Helper) -> Result<Self> {
-        let mut painter = Painter::new(Theme::new(settings.theme(), settings.accent()))?;
-        painter.use_settings(&settings);
+        let own = Settings::themes_folder().map(|f| OwnTheme::load_all(&f)).unwrap_or_default();
+        let mut painter = Painter::new(settings.theme(&own))?;
+        painter.use_settings(&settings, &own);
         Ok(Self {
-            settings,
+            own,
             visible: false,
             unsaved: false,
             fx: Fx::new(settings.motion()),
             typing: Typing::new(helper),
             caption: None,
+            watcher: None,
+            heard: None,
+            song: String::new(),
             painter,
-            layout: Layout::new(&settings, false, 800.0, 300.0, 1.0),
+            layout: Layout::new(&settings, false, 1000.0, 400.0, 1000.0, 1.0),
             nav: false,
-            panel: None,
+            page: None,
             status: None,
             mods: Mods::default(),
             pad: Trackpad::new(1.0, settings.feel()),
             pointer: (0, 0),
+            fence: Fence::default(),
+            pad_used: false,
+            pad_away: false,
+            opened_itself: false,
+            pad_back: false,
+            clipboard: None,
+            clips: Clips::default(),
+            large: None,
+            type_out: None,
+            origin: (0, 0),
+            short: 1000.0,
             select: false,
             caps: caps_lock_on(),
             fingers: Vec::new(),
@@ -118,6 +179,7 @@ impl App {
             wallpaper: None,
             frost: None,
             started: std::time::Instant::now(),
+            settings,
         })
     }
 
@@ -136,10 +198,8 @@ impl App {
 
     /// Lays everything out again for a new size, keeping what the fingers are doing.
     pub fn fit(&mut self, w: i32, h: i32, scale: f32) {
-        self.layout = Layout::new(&self.settings, self.nav, w as f32, h as f32, scale);
-        if let Some(p) = &self.panel {
-            self.panel = Some(Panel::new(p.tab, w as f32, h as f32, scale));
-        }
+        self.layout = Layout::new(&self.shown(), self.nav, w as f32, h as f32, self.short, scale);
+        self.fit_page();
         self.base = None;
         if let Some(t) = &self.target {
             let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
@@ -151,25 +211,107 @@ impl App {
 
     /// Takes over settings that do not move anything.
     pub fn refresh(&mut self) {
-        self.painter.use_settings(&self.settings);
+        self.painter.use_settings(&self.settings, &self.own);
         self.pad.feel = self.settings.feel();
         self.fx.level = self.settings.motion();
         self.base = None;
         self.frost = None;
+        if let Some(c) = &self.clipboard {
+            c.watch(self.settings.on(Item::Clips), self.settings.on(Item::ClipImages));
+        }
+        self.clips.trim(self.settings.get(Item::ClipCount));
     }
 
-    pub fn panel_open(&self) -> bool {
-        self.panel.is_some()
+    /// The settings with what is only so for the moment.
+    pub fn shown(&self) -> Settings {
+        let on = self.settings.on(Item::Trackpad) && !self.pad_away;
+        Settings { clips: self.clips_open(), ..self.settings.clone() }.with(Item::Trackpad, on as i32)
     }
 
-    pub fn open_panel(&mut self, open: bool) {
-        self.status = None;
-        self.panel = open.then(|| Panel::new(Tab::Look, self.layout.width, self.layout.height, self.layout.scale));
+    /// Whether a page is open that takes the place of the keys.
+    pub fn page_open(&self) -> bool {
+        self.page.is_some() && !self.clips_open()
+    }
+
+    pub fn page_shown(&self) -> bool {
+        self.page.is_some()
+    }
+
+    pub fn close_page(&mut self) {
+        self.page = None;
+        self.large = None;
+        self.type_out = None;
+    }
+
+    /// Whether the trackpad should make way for the text box that has focus.
+    fn wants_pad_away(&self) -> bool {
+        let text = self.typing.kind != Kind::Nothing;
+        text && !self.pad_back && self.settings.on(Item::PadAway) && self.settings.on(Item::Trackpad)
+    }
+
+    /// Something else has focus. Returns true if the trackpad has to come or go.
+    pub fn focus_moved(&mut self) -> bool {
+        self.pad_back &= self.typing.kind != Kind::Nothing;
+        self.wants_pad_away() != self.pad_away
+    }
+
+    /// Moves the trackpad out of the way or back. The window has to be arranged after this.
+    pub fn settle_pad(&mut self) {
+        self.pad_away = self.wants_pad_away();
+    }
+
+    /// Takes in what the watcher has found out. The buttons wait until no finger is on the
+    /// keyboard, because they push others aside. Returns true if there is something new to see.
+    pub fn settle_media(&mut self) -> bool {
+        match &self.watcher {
+            Some(w) => self.heard = w.news.try_iter().last().or(self.heard.take()),
+            None => self.heard = Some(Song::default()),
+        }
+        if self.touched() {
+            return false;
+        }
+        let Some(song) = self.heard.take() else { return false };
+        let moves = song.playing != self.settings.media;
+        if !moves && song.title == self.song {
+            return false;
+        }
+        self.settings.media = song.playing;
+        self.song = song.title;
+        if moves {
+            self.fx.clear();
+            self.fit(self.layout.width as i32, self.layout.height as i32, self.layout.scale);
+        }
+        true
+    }
+
+    pub fn touched(&self) -> bool {
+        !self.fingers.is_empty()
+    }
+
+    fn touches(&self) -> impl Iterator<Item = Touch> + '_ {
+        self.fingers.iter().filter_map(|(_, h)| if let Held::Page(t) = h { Some(*t) } else { None })
+    }
+
+    /// Whether every frame has something new to show.
+    pub fn moving(&self) -> bool {
+        self.visible && (self.fx.busy() || self.page_busy())
+    }
+
+    /// Whether a flick on the trackpad is still scrolling.
+    pub fn rolling(&self) -> bool {
+        self.pad.rolling()
+    }
+
+    pub fn roll(&mut self) {
+        let now = self.now();
+        if let Some(out) = self.pad.roll(now) {
+            Batch::default().mouse(out).send();
+        }
     }
 
     /// Lets the keys fly in from the bottom middle.
     pub fn enter(&mut self) {
-        if self.panel.is_none() {
+        if !self.page_open() {
             let now = self.now();
             self.fx.enter(self.layout.width / 2.0, self.layout.height, now);
         }
@@ -238,14 +380,41 @@ impl App {
                     b.mouse(out);
                 }
                 Out::Move(dx, dy) => {
-                    let all = input::desktop();
-                    self.pointer.0 = (self.pointer.0 + dx).clamp(all.left, all.right - 1);
-                    self.pointer.1 = (self.pointer.1 + dy).clamp(all.top, all.bottom - 1);
-                    b.pointer_to(self.pointer, all);
+                    let (screen, keyboard) = self.areas();
+                    let across = (ACROSS * self.layout.scale) as i32;
+                    self.pointer = self.fence.step(self.pointer, (dx, dy), screen, keyboard, across);
+                    b.pointer_to(self.pointer, input::desktop());
+                }
+                Out::Back | Out::Forward => {
+                    self.typing.forget();
+                    b.mouse(out);
                 }
             }
         }
         b.send();
+    }
+
+    /// All screens together, and this window.
+    fn areas(&self) -> (Area, Area) {
+        let all = input::desktop();
+        let (x, y) = self.origin;
+        (
+            Area { left: all.left, top: all.top, right: all.right, bottom: all.bottom },
+            Area { left: x, top: y, right: x + self.layout.width as i32, bottom: y + self.layout.height as i32 },
+        )
+    }
+
+    /// Windows hides the pointer whenever a finger lands or lifts. Putting it where it already
+    /// is brings it back at once.
+    fn show_pointer(&mut self) {
+        Batch::default().pointer_to(self.pointer, input::desktop()).send();
+        self.pad_used = true;
+    }
+
+    /// Where the trackpad left the pointer, unless a mouse has taken it elsewhere since.
+    pub fn left_pointer(&self) -> bool {
+        let (x, y) = input::pointer();
+        (x - self.pointer.0).abs() <= 2 && (y - self.pointer.1).abs() <= 2
     }
 
     fn set_select(&mut self, on: bool) {
@@ -326,18 +495,17 @@ impl App {
 
     /// `x, y` are relative to the window; `sx, sy` is its position on screen.
     pub fn finger_down(&mut self, id: u32, x: f32, y: f32, time: u32, is_mouse: bool) -> Option<Command> {
-        if self.fx.leaving() {
+        // Any touch stops the typing.
+        if self.fx.leaving() || self.type_out.take().is_some() {
             return None;
         }
-        if let Some(p) = &self.panel {
-            let handle = self.layout.hit(x, y).filter(|t| matches!(t, Target::Grip));
-            let held = match (p.hit(x, y), handle) {
-                (Some(t), _) => Held::Panel(t),
-                (None, Some(_)) => Held::Grip { dx: x as i32, dy: y as i32 },
-                _ => return None,
-            };
-            self.fingers.push((id, held));
-            return None;
+        if self.page_open() || (self.clips_open() && self.layout.side.is_some_and(|r| r.contains(x, y))) {
+            let touch = self.page_down(x, y)?;
+            let grip = touch.target.is_none() && self.layout.hit(x, y) == Some(Target::Grip);
+            let nudges = matches!(touch.target, Some(page::PageTarget::Panel(bramble::panel::PanelTarget::Nudge(..))));
+            self.fingers.push((id, if grip { Held::Grip { dx: x as i32, dy: y as i32 } } else { Held::Page(touch) }));
+            self.repeating = nudges.then_some(id);
+            return nudges.then_some(Command::StartRepeat(420));
         }
         if !self.typing.strip.is_empty() && self.layout.strip.contains(x, y) {
             let n = self.typing.strip.len();
@@ -355,16 +523,50 @@ impl App {
             // The mouse pointer cannot drive the pad that is driving it.
             Target::Pad if is_mouse => return None,
             Target::Pad => {
-                self.pointer = input::pointer();
+                self.start_pointer();
                 let outs = self.pad.down(id, x, y, time);
                 self.mouse(outs);
                 Held::Pad
+            }
+            Target::Wheel(_) if is_mouse => return None,
+            Target::Wheel(part) => {
+                self.start_pointer();
+                let held = Held::Wheel { part, y };
+                if part == WheelPart::Track {
+                    self.pad.strip_down(y, time);
+                } else {
+                    let out = self.pad.notch(part == WheelPart::Up);
+                    self.mouse(vec![out]);
+                    self.repeating = Some(id);
+                }
+                self.fingers.push((id, held));
+                return (part != WheelPart::Track).then_some(Command::StartRepeat(GLIDE_AFTER_MS));
             }
             Target::PadLeft => self.pad_button(Button::Left),
             Target::PadRight => self.pad_button(Button::Right),
         };
         self.fingers.push((id, held));
         None
+    }
+
+    /// The pointer appears where it was, but never on the keyboard.
+    fn start_pointer(&mut self) {
+        if !self.fingers.iter().any(|(_, h)| matches!(h, Held::Pad | Held::Wheel { .. })) {
+            let (screen, keyboard) = self.areas();
+            self.pointer = self.fence.start(input::pointer(), Some(self.pointer), screen, keyboard);
+        }
+        self.show_pointer();
+    }
+
+    /// Ends what scrolling with Ctrl, Shift or Alt has begun.
+    fn end_scroll(&mut self) {
+        if self.mods.active(Mod::Ctrl) {
+            self.pad.stop_rolling(); // zooming ends with the fingers
+        }
+        if std::mem::take(&mut self.scroll_mods) {
+            self.mods.end_key();
+            Batch::default().mods(self.mods.sync(false)).send();
+        }
     }
 
     fn pad_button(&mut self, b: Button) -> Held {
@@ -381,6 +583,13 @@ impl App {
         };
         self.fx.press(index, x, y, self.started.elapsed().as_secs_f64() * 1000.0);
         self.caption = (placed.zone == Zone::Bar && !key.name.is_empty()).then_some(key.name);
+        if let Action::Key(code @ vk::VOLUME_MUTE..=vk::MEDIA_PLAY) = action {
+            // Nothing to do with what is being typed or selected.
+            let shift = self.press(code);
+            self.fingers.push((id, Held::Key { index, code, shift }));
+            self.repeating = repeats(action).then_some(id);
+            return self.repeating.map(|_| Command::StartRepeat(self.settings.repeat_delay_ms()));
+        }
         self.flush_spaces();
         let held = match action {
             Action::Mod(which) => {
@@ -426,14 +635,28 @@ impl App {
         again.then_some(Command::StartRepeat(self.settings.repeat_delay_ms()))
     }
 
-    pub fn finger_move(&mut self, id: u32, x: f32, y: f32, sx: i32, sy: i32, time: u32) -> Option<Command> {
+    pub fn finger_move(&mut self, id: u32, x: f32, y: f32, time: u32) -> Option<Command> {
         let now = self.now();
+        let (sx, sy) = self.origin;
         let held = self.fingers.iter_mut().find(|(i, _)| *i == id).map(|(_, h)| h)?;
         match held {
             Held::Pad => {
                 self.fx.trace(x, y, now);
                 let outs = self.pad.motion(id, x, y, time);
                 self.mouse(outs);
+            }
+            Held::Others { popup, .. } => _ = popup.slide(x, y),
+            Held::Wheel { part: WheelPart::Track, y: at } => {
+                *at = y;
+                let outs = self.pad.strip_motion(y, time);
+                self.mouse(outs.into_iter().collect());
+            }
+            Held::Page(touch) => {
+                let touch = *touch;
+                let touch = self.page_move(touch, x, y);
+                if let Some((_, held)) = self.fingers.iter_mut().find(|(i, _)| *i == id) {
+                    *held = Held::Page(touch);
+                }
             }
             Held::Space { slide, typed: false, .. } => {
                 let codes = slide.motion(x, y);
@@ -459,12 +682,18 @@ impl App {
         if self.repeating == Some(id) {
             self.repeating = None;
         }
-        if let Held::Key { index, .. } | Held::Space { index, .. } | Held::Done { index, .. } | Held::Mod { index, .. } | Held::Control { index, .. } = &held {
+        if let Held::Key { index, .. } | Held::Space { index, .. } | Held::Done { index, .. } | Held::Others { index, .. } | Held::Mod { index, .. } | Held::Control { index, .. } = &held {
             let now = self.now();
             self.fx.release(*index, now);
         }
         match held {
             Held::Key { code, shift, .. } => self.release(code, shift),
+            Held::Others { popup, .. } => {
+                if let Some(c) = popup.choice().filter(|_| !cancelled) {
+                    self.typing.forget();
+                    Batch::default().mods(self.mods.sync(false)).chord(&[vk::BACK]).character(c).send();
+                }
+            }
             Held::Space { slide, typed, .. } => {
                 if !slide.sliding && !typed && !cancelled {
                     self.type_space();
@@ -480,23 +709,28 @@ impl App {
                 b.send();
             }
             Held::Control { index, which } if !cancelled && self.layout.hit(x, y) == Some(Target::Key(index)) => {
-                return Some(self.control(which));
+                return self.control(which);
             }
             Held::Suggestion(i) if !cancelled && self.layout.strip.contains(x, y) => {
                 if let Some(e) = self.typing.pick(i, &mut self.settings, &self.layout) {
                     self.edit(e);
                 }
             }
-            Held::Panel(t) if !cancelled && self.panel.as_ref().is_some_and(|p| p.hit(x, y) == Some(t)) => {
-                return self.choose(t);
-            }
+            Held::Page(touch) => return self.page_up(touch, x, y, cancelled),
             Held::Pad => {
                 let outs = if cancelled { self.pad.cancel() } else { self.pad.up(id, time) };
                 self.mouse(outs);
-                if std::mem::take(&mut self.scroll_mods) {
-                    self.mods.end_key();
-                    Batch::default().mods(self.mods.sync(false)).send();
+                self.show_pointer();
+                self.end_scroll();
+            }
+            Held::Wheel { part, .. } => {
+                if part == WheelPart::Track && !cancelled {
+                    self.pad.strip_up(time);
+                } else {
+                    self.pad.stop_rolling();
                 }
+                self.show_pointer();
+                self.end_scroll();
             }
             Held::PadButton(b) => self.mouse(vec![Out::Up(b)]),
             _ => {}
@@ -504,72 +738,63 @@ impl App {
         None
     }
 
-    fn control(&mut self, c: Control) -> Command {
-        match c {
-            Control::Hide => Command::Hide,
-            Control::Mode(m) => Command::SetMode(m),
-            Control::Trackpad => {
-                let on = self.settings.on(Item::Trackpad);
-                self.settings.set(Item::Trackpad, !on as usize);
-                Command::Arrange
-            }
-            Control::Navigate => {
-                self.nav = !self.nav;
-                Command::Arrange
-            }
-            Control::Settings => {
-                self.open_panel(true);
-                Command::Arrange
+    fn control(&mut self, c: Control) -> Option<Command> {
+        if self.clips_open() && matches!(c, Control::Clipboard | Control::Trackpad | Control::Mode(_)) {
+            self.close_page();
+            let back = c == Control::Trackpad && self.shown().on(Item::Trackpad);
+            if c == Control::Clipboard || back {
+                return Some(Command::Swap);
             }
         }
-    }
-
-    fn choose(&mut self, t: PanelTarget) -> Option<Command> {
-        let item = match t {
-            PanelTarget::Close => {
-                self.open_panel(false);
-                return Some(Command::Arrange);
+        match c {
+            Control::Hide => return Some(Command::Hide),
+            Control::Mode(m) => return Some(Command::SetMode(m)),
+            Control::Trackpad if self.pad_away => self.pad_back = true,
+            Control::Trackpad if self.pad_back => self.pad_back = false,
+            Control::Trackpad => {
+                let on = self.settings.on(Item::Trackpad);
+                self.settings.set(Item::Trackpad, !on as i32);
             }
-            PanelTarget::Tab(tab) => {
-                let l = &self.layout;
-                self.panel = Some(Panel::new(tab, l.width, l.height, l.scale));
-                self.status = None;
+            Control::Navigate => self.nav = !self.nav,
+            Control::Settings => self.open_settings(Tab::Themes),
+            Control::Clipboard if self.settings.on(Item::Clips) => {
+                self.open_clips();
+                return Some(Command::Swap);
+            }
+            Control::Clipboard => {
+                self.chord(&[vk::LWIN, b'V' as u16]);
                 return None;
             }
-            PanelTarget::Button(PanelButton::Forget) => {
-                self.typing.words.forget();
-                self.typing.save();
-                self.settings.aim = Default::default();
-                self.status = Some("Forgotten");
-                return Some(Command::Refresh);
-            }
-            PanelTarget::Button(PanelButton::Reset) => {
-                let (s, new) = (self.settings, Settings::default());
-                self.settings = Settings { mode: s.mode, aim: s.aim, installed: s.installed, ..new };
-                return Some(Command::Arrange);
-            }
-            PanelTarget::Flip(item) => {
-                let on = self.settings.on(item);
-                self.settings.set(item, !on as usize);
-                item
-            }
-            PanelTarget::Choose(item, i) => {
-                self.settings.set(item, i);
-                item
-            }
-        };
-        let moves = matches!(item, Item::Height | Item::Spacing | Item::FunctionRow | Item::Trackpad | Item::Place);
-        Some(if moves { Command::Arrange } else { Command::Refresh })
+        }
+        Some(Command::Arrange)
     }
 
     /// Auto-repeat; returns false when the timer can stop.
     pub fn repeat(&mut self) -> bool {
         let Some(id) = self.repeating else { return false };
+        if let Some(mut touch) = self.fingers.iter().find_map(|(i, h)| if let Held::Page(t) = h && *i == id { Some(*t) } else { None }) {
+            let again = self.page_repeat(&mut touch);
+            self.fingers.retain(|(i, _)| *i != id);
+            self.fingers.push((id, Held::Page(touch)));
+            return again;
+        }
+        if self.show_others(id) {
+            return false;
+        }
         match self.fingers.iter_mut().find(|(i, _)| *i == id).map(|(_, h)| h) {
             Some(Held::Key { code, .. }) => {
-                Batch::default().key(*code, PRESS).send();
-                self.typing.forget();
+                let code = *code;
+                Batch::default().key(code, PRESS).send();
+                if !(vk::VOLUME_MUTE..=vk::MEDIA_PLAY).contains(&code) {
+                    self.typing.forget();
+                }
                 true
+            }
+            Some(Held::Wheel { part, .. }) => {
+                // From here on it moves with every frame.
+                let up = *part == WheelPart::Up;
+                self.pad.glide(up);
+                false
             }
             Some(Held::Done { again: Some(keys), .. }) => {
                 Batch::default().chord(keys).send();
@@ -582,6 +807,26 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// The key under this finger has been held for a while. If it has other characters they
+    /// come up now; if not, or in a shortcut, it repeats.
+    fn show_others(&mut self, id: u32) -> bool {
+        let Some(at) = self.fingers.iter().position(|(i, _)| *i == id) else { return false };
+        let Held::Key { index, code, shift } = self.fingers[at].1 else { return false };
+        let k = self.layout.keys[index];
+        if !self.settings.on(Item::Hold) || k.zone != Zone::Keys || self.shortcut() || self.mods.active(Mod::Fn) {
+            return false;
+        }
+        let shifted = self.mods.active(Mod::Shift);
+        let chars = others(&k.key, shifted, shifted != self.caps);
+        if chars.is_empty() {
+            return false;
+        }
+        self.release(code, shift);
+        let popup = Popup::new(&chars, k.face, self.layout.width, self.layout.scale);
+        self.fingers[at].1 = Held::Others { index, popup };
+        true
     }
 
     pub fn pad_pending(&self) -> bool {
@@ -627,6 +872,11 @@ impl App {
         let (w, h) = (self.layout.width as u32, self.layout.height as u32);
         let now = self.now();
         self.fx.advance(now);
+        if let Some(s) = self.page.as_mut().and_then(Page::scroll) {
+            s.advance(now);
+        }
+        let open = self.large.as_ref().map(|(id, _)| id | LARGE);
+        self.painter.forget_pictures(|n| Some(n) == open || self.clips.find(n).is_some());
         if self.target.is_none() {
             self.base = None;
             self.frost = None;
@@ -635,7 +885,7 @@ impl App {
         }
         let target = self.target.clone().unwrap();
         let look = Look::of(&self.mods, self.caps);
-        if self.panel.is_none() && self.base.as_ref().is_none_or(|(l, _)| *l != look) {
+        if !self.page_open() && self.base.as_ref().is_none_or(|(l, _)| *l != look) {
             unsafe {
                 let off = target.CreateCompatibleRenderTarget(None, None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
                 off.BeginDraw();
@@ -667,6 +917,7 @@ impl App {
             mods: &self.mods,
             caps: self.caps,
             select: self.select,
+            clips: self.clips_open(),
             contacts: &contacts,
             pad_left: button(Button::Left),
             pad_right: button(Button::Right),
@@ -678,22 +929,23 @@ impl App {
                     _ => None,
                 }),
             }),
-            caption: self.caption,
+            caption: self.caption.or((!self.song.is_empty()).then_some(self.song.as_str())),
+            popup: self.fingers.iter().find_map(|(_, h)| if let Held::Others { popup, .. } = h { Some(popup) } else { None }),
+            wheel: self.fingers.iter().find_map(|(_, h)| if let Held::Wheel { part, y } = h { Some((*part, *y)) } else { None }),
         };
         let done = unsafe {
             target.BeginDraw();
-            let drawn = match &self.panel {
-                Some(p) => {
-                    let pressed = self.fingers.iter().find_map(|(_, h)| match h {
-                        Held::Panel(t) => Some(*t),
-                        _ => None,
-                    });
+            let drawn = match &self.page {
+                Some(p) if self.page_open() => {
                     let all = Rect::new(0.0, 0.0, w as f32, h as f32);
-                    self.painter
-                        .paint_background(&target, all, frost)
-                        .and_then(|_| self.painter.paint_panel(&target, p, &self.settings, pressed, self.status))
+                    self.painter.paint_background(&target, all, frost).and_then(|_| self.paint_page(&target, p))
                 }
-                None => self.painter.paint_frame(&target, &self.layout, look, &self.base.as_ref().unwrap().1, frost, &live),
+                page => {
+                    let base = &self.base.as_ref().unwrap().1;
+                    let beside = page.as_ref().filter(|_| !self.fx.leaving());
+                    let keys = self.painter.paint_frame(&target, &self.layout, look, base, frost, &live);
+                    keys.and_then(|_| beside.map_or(Ok(()), |p| self.paint_page(&target, p)))
+                }
             };
             target.EndDraw(None, None).and(drawn)
         };

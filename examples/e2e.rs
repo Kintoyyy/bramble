@@ -2,14 +2,22 @@
 //! Usage: cargo run --example e2e -- <bramble.exe> <folder for pictures>
 //! It types only while its own window has focus, and stops otherwise.
 
-use bramble::layout::{Action, Control, Layout, Mode, Rect, Zone, vk};
-use bramble::panel::{Panel, PanelTarget};
+use bramble::bar::{Bar, BarPage, BarTarget};
+use bramble::clips::{Body, Card, ClipPage, ClipTarget, Clips};
+use bramble::editor::{EditTarget, Editor, Knob};
+use bramble::hold::{Popup, others};
+use bramble::layout::{Action, Control, Layout, Mode, Playing, Rect, TOOLS, Zone, vk};
+use bramble::panel::{Button, Panel, PanelTarget};
 use bramble::settings::{Item, Settings, Tab};
+use bramble::theme::{ACCENTS, Theme, ThemeId};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use windows::Foundation::TypedEventHandler;
+use windows::Media::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Input::Pointer::*;
@@ -19,12 +27,17 @@ use windows::core::{PCWSTR, Result, w};
 static CLICKS: AtomicI32 = AtomicI32::new(0);
 static MENUS: AtomicI32 = AtomicI32::new(0);
 static WHEEL: AtomicI32 = AtomicI32::new(0);
+static SIDE: AtomicI32 = AtomicI32::new(0);
+/// What the player was asked to do: 1 is pause, 100 is play, 10000 is next.
+static PLAYER: AtomicI32 = AtomicI32::new(0);
 static FAILED: AtomicI32 = AtomicI32::new(0);
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND if wp.0 == 7 => _ = CLICKS.fetch_add(1, Relaxed),
         WM_CONTEXTMENU => _ = MENUS.fetch_add(1, Relaxed),
+        // 1 is back, 2 is forward.
+        WM_XBUTTONUP => _ = SIDE.fetch_add(if wp.0 >> 16 == 1 { 1 } else { 100 }, Relaxed),
         WM_MOUSEWHEEL => _ = WHEEL.fetch_add((wp.0 >> 16) as i16 as i32, Relaxed),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -121,8 +134,14 @@ struct Rig {
     edit: HWND,
     touch: Touch,
     nav: bool,
+    /// How many themes of one's own there are.
+    own: usize,
     layout: Layout,
     at: RECT,
+    bar: Bar,
+    media: Playing,
+    /// Where the clipboard goes.
+    side: Rect,
 }
 
 fn frame(h: HWND) -> RECT {
@@ -145,11 +164,13 @@ impl Rig {
         self.at = frame(self.keyboard);
         let scale = unsafe { GetDpiForWindow(self.keyboard) } as f32 / 96.0;
         let (w, h) = ((self.at.right - self.at.left) as f32, (self.at.bottom - self.at.top) as f32);
-        let s = Settings { mode, ..Settings::default() }.with(Item::Trackpad, pad as usize);
-        self.layout = Layout::new(&s, self.nav, w, h, scale);
+        let s = Settings { mode, bar: self.bar.clone(), media: self.media, ..Settings::default() }.with(Item::Trackpad, pad as i32);
+        let short = unsafe { GetSystemMetrics(SM_CXSCREEN).min(GetSystemMetrics(SM_CYSCREEN)) } as f32;
+        self.layout = Layout::new(&s, self.nav, w, h, short, scale);
+        self.side = Layout::new(&Settings { clips: true, ..s }, self.nav, w, h, short, scale).side.unwrap();
     }
     fn panel(&self, tab: Tab) -> Panel {
-        Panel::new(tab, self.layout.width, self.layout.height, self.layout.scale)
+        Panel::new(tab, self.own, self.layout.width, self.layout.height, self.layout.scale)
     }
     /// Taps something on the settings screen.
     fn choose(&mut self, tab: Tab, what: PanelTarget) {
@@ -160,11 +181,102 @@ impl Rig {
             PanelTarget::Choose(item, i) => p.rows.iter().find(|r| r.item == item).unwrap().choices[i],
             PanelTarget::Flip(item) => p.rows.iter().find(|r| r.item == item).unwrap().switch.unwrap(),
             PanelTarget::Button(b) => p.buttons.iter().find(|(x, _)| *x == b).unwrap().1,
+            PanelTarget::Nudge(item, up) => {
+                let s = p.rows.iter().find(|r| r.item == item).unwrap().slider.unwrap();
+                if up { s.more } else { s.less }
+            }
+            PanelTarget::UseTheme(i) => Panel::sample(p.themes[i], p.scale),
+            PanelTarget::EditTheme(i) => Panel::edit(p.themes[i], p.scale),
+            PanelTarget::Slide(_) => unreachable!("sliders are dragged"),
+        };
+        let mut r = r;
+        let scrolls = r.y >= p.body.y;
+        if p.scroll.max > 0.0 && scrolls {
+            // To the very end or to the very top, whichever shows it.
+            let far = r.bottom() > p.body.bottom();
+            let (x, y) = self.on_screen(p.body);
+            let by = (p.body.h * 0.45) as i32 * if far { -1 } else { 1 };
+            for _ in 0..(p.scroll.max / by.abs() as f32).ceil() as i32 {
+                self.touch.down(0, (x, y - by / 2));
+                self.touch.slide(0, (x, y - by / 2), (x, y + by / 2), 6);
+                self.touch.up(0);
+                pump(150);
+            }
+            r.y -= if far { p.scroll.max } else { 0.0 };
+        }
+        assert!(!scrolls || (r.y >= p.body.y - 1.0 && r.bottom() <= p.body.bottom() + 1.0), "{what:?} is out of sight");
+        let at = self.on_screen(r);
+        self.touch.tap(at);
+        pump(450);
+    }
+    /// Drags a slider from the middle of its track to a part of it.
+    fn drag(&mut self, tab: Tab, item: Item, to: f32) {
+        let p = self.panel(tab);
+        let rail = Panel::rail(p.rows.iter().find(|r| r.item == item).unwrap().slider.unwrap().track, p.scale);
+        let (from, y) = self.on_screen(rail);
+        let to = self.at.left + (rail.x + rail.w * to).round() as i32;
+        self.touch.down(0, (from, y));
+        self.touch.slide(0, (from, y), (to, y), 12);
+        self.touch.up(0);
+        pump(450);
+    }
+    /// Taps something on the clipboard page.
+    fn clip(&mut self, clips: &Clips, open: Option<u64>, what: ClipTarget) {
+        let mut p = ClipPage::new(clips, self.side, self.layout.scale);
+        p.open = open;
+        p.fit(clips, self.side, self.layout.scale);
+        // What is further down has to be scrolled to first.
+        if let (None, ClipTarget::Paste(id) | ClipTarget::Pin(id) | ClipTarget::Open(id)) = (open, what)
+            && let Some(card) = p.cards.iter().find(|c| c.id == id).filter(|c| c.at.bottom() > p.body.bottom())
+        {
+            let by = card.at.bottom() - p.body.bottom() + 30.0;
+            let (x, y) = self.on_screen(p.body);
+            let half = (p.body.h * 0.4) as i32;
+            // The first bit only tells a scroll from a tap.
+            let meant = (9.0 * p.scale) as i32;
+            self.touch.down(0, (x, y + half));
+            self.touch.slide(0, (x, y + half), (x, y + half - meant - by as i32), 12);
+            for _ in 0..15 {
+                self.touch.to(0, (x, y + half - meant - by as i32));
+                pump(10);
+            }
+            self.touch.up(0);
+            pump(300);
+            p.scroll.at = by.min(p.scroll.max);
+        }
+        let moved = p.scroll.at;
+        let card = |id: u64| {
+            let at = p.cards.iter().find(|c| c.id == id).unwrap().at;
+            Rect { y: at.y - moved, ..at }
+        };
+        let r = match (p.header.iter().find(|(t, _)| *t == what), what) {
+            (Some((_, r)), _) => *r,
+            (_, ClipTarget::Paste(id)) => Card::content(card(id), p.scale),
+            (_, ClipTarget::Pin(id)) => Card::pin(card(id), p.scale),
+            (_, ClipTarget::Open(id)) => Card::open(card(id), p.scale),
+            _ => panic!("{what:?} is not on this page"),
         };
         let at = self.on_screen(r);
         self.touch.tap(at);
         pump(450);
     }
+    /// Two fingers from one place to another. Returns how far the wheel turned meanwhile.
+    fn two(&mut self, from: (i32, i32), to: (i32, i32), steps: i32) -> i32 {
+        let before = WHEEL.load(Relaxed);
+        let next = |(x, y): (i32, i32)| (x + 80, y);
+        self.touch.down(0, from);
+        self.touch.down(1, next(from));
+        for i in 1..=steps {
+            let at = (from.0 + (to.0 - from.0) * i / steps, from.1 + (to.1 - from.1) * i / steps);
+            self.touch.to(0, at);
+            self.touch.to(1, next(at));
+            pump(8);
+        }
+        self.touch.up(0);
+        self.touch.up(1);
+        WHEEL.load(Relaxed) - before
+    }
+
     fn on_screen(&self, r: Rect) -> (i32, i32) {
         let (x, y) = r.center();
         (self.at.left + x as i32, self.at.top + y as i32)
@@ -217,7 +329,12 @@ impl Rig {
     }
     fn picture(&self, folder: &str, name: &str) {
         pump(250);
-        let r = frame(self.keyboard);
+        screen_picture(folder, name, frame(self.keyboard));
+    }
+}
+
+fn screen_picture(folder: &str, name: &str, r: RECT) {
+    {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         unsafe {
             let screen = GetDC(None);
@@ -241,6 +358,40 @@ impl Rig {
             _ = DeleteDC(dc);
             ReleaseDC(None, screen);
         }
+    }
+}
+
+/// Where the lines of an open menu are, without the separators.
+/// Which window gets a click at the pointer, to explain one that went missing.
+fn under_pointer() -> String {
+    unsafe {
+        let mut p = POINT::default();
+        _ = GetCursorPos(&mut p);
+        let w = WindowFromPoint(p);
+        let top = GetAncestor(w, GA_ROOT);
+        let name = |w| {
+            let (mut class, mut title) = ([0u16; 80], [0u16; 80]);
+            let (c, t) = (GetClassNameW(w, &mut class), GetWindowTextW(w, &mut title));
+            format!("{} {:?}", String::from_utf16_lossy(&class[..c as usize]), String::from_utf16_lossy(&title[..t as usize]))
+        };
+        let down = windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) < 0;
+        format!("pointer at {},{} over {} in {}, {}, left button {}", p.x, p.y, name(w), name(top), show(frame(top)), if down { "down" } else { "up" })
+    }
+}
+
+fn menu_items() -> Vec<RECT> {
+    const MN_GETHMENU: u32 = 0x01E1;
+    unsafe {
+        let Ok(w) = FindWindowW(w!("#32768"), None) else { return Vec::new() };
+        if !IsWindowVisible(w).as_bool() {
+            return Vec::new();
+        }
+        let menu = HMENU(SendMessageW(w, MN_GETHMENU, None, None).0 as _);
+        let rect = |i| {
+            let mut r = RECT::default();
+            (GetMenuItemID(menu, i) != 0 && GetMenuItemRect(None, menu, i as u32, &mut r).is_ok()).then_some(r)
+        };
+        (0..GetMenuItemCount(Some(menu))).filter_map(rect).collect()
     }
 }
 
@@ -304,8 +455,8 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     println!("visible after {} ms", t.elapsed().as_millis());
     pump(700);
 
-    let mut r = Rig { keyboard, window: win, edit, touch: Touch::default(), nav: false,
-        layout: Layout::new(&Settings::default(), false, 800.0, 400.0, 1.0), at: before };
+    let mut r = Rig { keyboard, window: win, edit, touch: Touch::default(), nav: false, own: 0, bar: Bar::default(), media: Playing::Nothing, side: Rect::default(),
+        layout: Layout::new(&Settings::default(), false, 1000.0, 400.0, 1000.0, 1.0), at: before };
     r.sync(Mode::Full, true);
     check("desktop shrinks above the keyboard", work().bottom == r.at.top, format!("was {} now {} keyboard {}", show(before), show(work()), show(r.at)));
     let mut drawn = RECT::default();
@@ -338,6 +489,12 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
         KEYS.take();
         CHARS.take();
         r.touch.tap(r.on_screen(k.face));
+        // One that is late still counts, and so does one too many.
+        let t = Instant::now();
+        while KEYS.with_borrow(|k| k.is_empty()) && t.elapsed().as_millis() < 500 {
+            pump(5);
+        }
+        pump(5);
         let got = KEYS.take();
         tested += 1;
         if got.len() != 1 || got[0].0 != code as u32 {
@@ -384,16 +541,49 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     r.touch.up(1);
     r.touch.up(2);
     r.expect("fast rollover keeps the space in order", "a x");
-    r.touch.down(0, a);
-    for _ in 0..25 {
-        r.touch.to(0, a); // injected contacts expire unless they keep reporting
-        pump(30);
-    }
+    // Injected contacts expire unless they keep reporting.
+    let hold = |r: &mut Rig, at: (i32, i32), ms: i32| {
+        r.touch.down(0, at);
+        for _ in 0..ms / 30 {
+            r.touch.to(0, at);
+            pump(30);
+        }
+    };
+    let k = r.key("k"); // has no other characters
+    hold(&mut r, k, 750);
     r.touch.up(0);
     pump(60);
     let n = r.text().len();
     r.clear();
     check("holding a key repeats", (5..=16).contains(&n), n);
+    let one = r.key("1");
+    hold(&mut r, one, 600);
+    r.touch.up(0);
+    r.expect("holding 1 types what is above it", "!");
+    let e = r.key("e");
+    let face = r.layout.keys.iter().find(|k| k.zone == Zone::Keys && k.key.label == "e").unwrap();
+    let popup = Popup::new(&others(&face.key, false, false), face.face, r.layout.width, r.layout.scale);
+    let second = (r.on_screen(popup.cells[1].1).0, e.1);
+    r.word("cr");
+    hold(&mut r, e, 600);
+    r.touch.slide(0, e, second, 8);
+    r.picture(out, "live-hold");
+    r.touch.up(0);
+    r.word("me ");
+    r.expect("sliding picks another one", "cr\u{e8}me ");
+    hold(&mut r, e, 600);
+    r.touch.slide(0, e, (e.0, e.1 + 170), 8);
+    r.touch.up(0);
+    r.expect("sliding down keeps the letter", "e");
+    let (ctrl, at) = (r.key("Ctrl"), r.key("a"));
+    r.touch.tap(ctrl);
+    KEYS.take();
+    hold(&mut r, at, 700);
+    r.touch.up(0);
+    pump(60);
+    let n = KEYS.take().iter().filter(|k| k.0 == 0x41).count();
+    check("shortcuts repeat as before", n > 3, n);
+    r.clear();
 
     // --- select, copy, paste
     r.word("one two");
@@ -404,16 +594,17 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     let (mut from, mut to) = (0u32, 0u32);
     unsafe { SendMessageW(edit, 0x00B0, Some(WPARAM(&raw mut from as usize)), Some(LPARAM(&raw mut to as isize))) };
     check("Select + arrows highlights", (from, to) == (4, 7), format!("{from}..{to}"));
-    let clip = Clipboard::save();
-    if let Some(clip) = clip {
+    let saved_clip = Clipboard::save();
+    if saved_clip.is_some() {
         r.tap("Copy");
         r.tap("Fn");
         r.tap("\u{E76C}"); // End
         r.tap("Paste");
         r.tap("Paste");
         r.expect("Copy then Paste", "one twotwotwo");
-        clip.restore();
+        clipboard_page(&mut r, &data, out);
     } else {
+        println!("SKIP clipboard page (the clipboard holds something that could not be put back)");
         // Leave what the user copied alone: with a button focused these keys do nothing.
         r.clear();
         unsafe { _ = SetFocus(Some(button)) };
@@ -427,6 +618,9 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
         }
         unsafe { _ = SetFocus(Some(edit)) };
         pump(200);
+    }
+    if let Some(clip) = saved_clip {
+        clip.restore();
     }
     KEYS.take();
     r.tap("Fn");
@@ -486,11 +680,15 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     pump(300);
     r.touch.tap(pad);
     pump(300);
-    check("trackpad tap clicks", CLICKS.load(Relaxed) == 1, CLICKS.load(Relaxed));
+    check("trackpad tap clicks", CLICKS.load(Relaxed) == 1, format!("{}; {}", CLICKS.load(Relaxed), under_pointer()));
     let left_button = r.on_screen(r.layout.pad.unwrap().left);
     r.touch.tap(left_button);
     pump(100);
-    check("left button clicks", CLICKS.load(Relaxed) == 2, CLICKS.load(Relaxed));
+    check("left button clicks", CLICKS.load(Relaxed) == 2, format!("{}; {}", CLICKS.load(Relaxed), under_pointer()));
+    if std::env::args().nth(3).as_deref() == Some("clicks") {
+        screen_picture(out, "live-clicks", RECT { left: 0, top: 0, right: 1600, bottom: 2560 });
+        return Ok(());
+    }
     unsafe { _ = SetCursorPos(b.right + 60, middle.1) };
     pump(60);
     r.touch.down(0, pad);
@@ -512,6 +710,147 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     pump(100);
     check("two fingers scroll", WHEEL.load(Relaxed) > 60, WHEEL.load(Relaxed));
     check("trackpad never steals focus", r.focused(), "");
+
+    // --- the scroll strip, with one finger
+    let wheel = r.layout.pad.unwrap().wheel.unwrap();
+    let (up, down, track) = (r.on_screen(wheel.up), r.on_screen(wheel.down), r.on_screen(wheel.face));
+    let turned = |from: i32| WHEEL.load(Relaxed) - from;
+    pump(2500); // the flick before may still be rolling
+    let from = WHEEL.load(Relaxed);
+    r.touch.tap(down);
+    pump(500);
+    let first = turned(from);
+    r.touch.tap(up);
+    pump(500);
+    check("the arrows of the scroll strip scroll one notch", (first, turned(from)) == (-120, 0), format!("{first}, then {}", turned(from)));
+    let from = WHEEL.load(Relaxed);
+    r.touch.down(0, down);
+    for _ in 0..100 {
+        r.touch.to(0, down);
+        pump(8);
+    }
+    r.picture(out, "live-strip");
+    r.touch.up(0);
+    pump(80);
+    let held = turned(from);
+    pump(500);
+    check("holding one goes on until it is let go", held < -600 && turned(from) == held, format!("{held}, half a second later {}", turned(from)));
+    let from = WHEEL.load(Relaxed);
+    r.touch.down(0, track);
+    r.touch.slide(0, track, (track.0, track.1 - 100), 40);
+    r.touch.up(0);
+    pump(400);
+    let slow = turned(from);
+    r.touch.down(0, track);
+    r.touch.slide(0, track, (track.0, track.1 + 130), 6);
+    r.touch.up(0);
+    pump(60);
+    let lifted = turned(from) - slow;
+    pump(1500);
+    let rolled = turned(from) - slow - lifted;
+    check("sliding along it scrolls, and a flick rolls on", slow > 150 && lifted < 0 && rolled < -200, format!("slowly up {slow}, flick down {lifted} and then {rolled}"));
+    check("the scroll strip never steals focus", r.focused(), "");
+
+    // --- scrolling: a flick rolls on, a finger stops it, fast fingers get further
+    let sideways = (pad.0 - 40, pad.1);
+    let slow = r.two(pad, (pad.0, pad.1 + 90), 40);
+    let lifted = WHEEL.load(Relaxed);
+    pump(800);
+    check("slow scrolling hardly rolls on", WHEEL.load(Relaxed) - lifted <= slow, format!("{slow} under the fingers, {} after", WHEEL.load(Relaxed) - lifted));
+    let fast = r.two(pad, (pad.0, pad.1 + 90), 7);
+    let lifted = WHEEL.load(Relaxed);
+    pump(1500);
+    let rolled = WHEEL.load(Relaxed) - lifted;
+    check("a flick rolls on", rolled > 240, format!("{fast} under the fingers, {rolled} after"));
+    check("fast fingers scroll further", fast + rolled > slow * 2, format!("slow {slow}, fast {}", fast + rolled));
+    r.two(pad, (pad.0, pad.1 + 90), 7);
+    pump(60);
+    r.touch.down(0, pad);
+    pump(40);
+    r.touch.to(0, pad);
+    pump(80); // what was sent before still has to arrive
+    let held = WHEEL.load(Relaxed);
+    for _ in 0..40 {
+        r.touch.to(0, pad);
+        pump(10);
+    }
+    r.touch.up(0);
+    pump(200);
+    check("a finger stops it", WHEEL.load(Relaxed) == held, WHEEL.load(Relaxed) - held);
+
+    // --- two fingers sideways
+    CLICKS.store(0, Relaxed);
+    let turned = r.two((pad.0 + 60, pad.1), (pad.0 - 100, pad.1 + 6), 14);
+    pump(150);
+    check("two fingers to the left go back", SIDE.swap(0, Relaxed) == 1 && turned == 0, format!("wheel {turned}"));
+    r.two((pad.0 - 100, pad.1), (pad.0 + 60, pad.1 + 6), 14);
+    pump(150);
+    let side = SIDE.swap(0, Relaxed);
+    check("two fingers to the right go forward", side == 100, side);
+    r.two(pad, (pad.0 + 14, pad.1 + 90), 25);
+    pump(600);
+    check("scrolling a bit askew does neither", SIDE.swap(0, Relaxed) == 0 && CLICKS.load(Relaxed) == 0, "");
+
+    // --- the pointer stays visible from swipe to swipe, and leaves after a while
+    let visible = || {
+        let mut c = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        unsafe { GetCursorInfo(&mut c) }.is_ok() && c.flags == CURSOR_SHOWING
+    };
+    unsafe { _ = SetCursorPos(middle.0, middle.1) };
+    pump(80);
+    // Looks all the time and remembers the longest time without a pointer.
+    let (mut gone, mut longest) = (None, 0);
+    let mut look = |ms: u128| {
+        let t = Instant::now();
+        while t.elapsed().as_millis() < ms {
+            gone = if visible() { None } else { gone.or(Some(Instant::now())) };
+            longest = longest.max(gone.map_or(0, |g: Instant| g.elapsed().as_millis()));
+            pump(1);
+        }
+        longest
+    };
+    let mut blink = 0;
+    for i in 0..8 {
+        let to = (sideways.0 + if i % 2 == 0 { 50 } else { -50 }, sideways.1);
+        r.touch.down(0, sideways);
+        for step in 1..=12 {
+            r.touch.to(0, (sideways.0 + (to.0 - sideways.0) * step / 12, to.1));
+            blink = look(8);
+        }
+        r.touch.up(0);
+        blink = blink.max(look(100));
+    }
+    check("the pointer does not blink between swipes", blink <= 25, format!("never gone for more than {blink} ms; 0.2: about 100"));
+    let t = Instant::now();
+    pump(2000);
+    let still = visible();
+    while visible() && t.elapsed().as_millis() < 6000 {
+        pump(50);
+    }
+    check("the pointer hides after three seconds", still && !visible(), format!("after {} ms", t.elapsed().as_millis()));
+    check("hiding it clicks nothing", CLICKS.load(Relaxed) == 0 && r.focused(), CLICKS.load(Relaxed));
+    r.touch.down(0, sideways);
+    r.touch.slide(0, sideways, (sideways.0 + 30, sideways.1), 6);
+    let back = visible();
+    r.touch.up(0);
+    check("and is back with the next swipe", back, "");
+    let mut lowest = 0;
+    for _ in 0..3 {
+        let from = (pad.0, pad.1 - 60);
+        r.touch.down(0, from);
+        r.touch.slide(0, from, (from.0, from.1 + 120), 12);
+        r.touch.up(0);
+        pump(40);
+        let mut p = POINT::default();
+        unsafe { _ = GetCursorPos(&mut p) };
+        lowest = lowest.max(p.y);
+        if p.y >= r.at.top - 2 {
+            break;
+        }
+    }
+    check("the pointer stops at the keyboard", lowest < r.at.top, format!("{lowest}, keyboard starts at {}", r.at.top));
+    unsafe { _ = SetCursorPos(middle.0, middle.1) };
+    pump(60);
 
     // --- the pointer is steady
     unsafe { _ = GetCursorPos(&mut p0) };
@@ -639,23 +978,225 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     // --- settings and themes
     r.press(Control::Settings);
     r.picture(out, "live-settings");
-    for (i, name) in ["modern", "light", "glass", "clear", "blackberry"].into_iter().enumerate() {
-        r.choose(Tab::Look, PanelTarget::Choose(Item::Theme, i));
-        r.choose(Tab::Look, PanelTarget::Close);
-        r.picture(out, &format!("live-{name}"));
-        r.press(Control::Settings);
+    let saved = || std::fs::read_to_string(format!("{data}\\Bramble\\settings.txt")).unwrap_or_default();
+    let has = |line: &str| saved().lines().any(|l| l == line);
+    let mut wrong = Vec::new();
+    for (i, id) in ThemeId::ALL.into_iter().enumerate() {
+        let name = id.name().to_lowercase();
+        r.choose(Tab::Themes, PanelTarget::UseTheme(i));
+        if !has(&format!("theme={name}")) {
+            wrong.push(id.name());
+        }
+        // The others look the same as drawn by the snapshot example.
+        if Theme::new(id, ACCENTS[0]).style.glassy() {
+            r.choose(Tab::Themes, PanelTarget::Close);
+            r.picture(out, &format!("live-{name}"));
+            r.press(Control::Settings);
+        }
     }
-    r.choose(Tab::Look, PanelTarget::Choose(Item::Theme, 0));
-    r.choose(Tab::Look, PanelTarget::Tab(Tab::Keys));
+    check("every theme can be chosen", wrong.is_empty(), format!("{} themes; not: {wrong:?}", ThemeId::ALL.len()));
+    r.choose(Tab::Themes, PanelTarget::UseTheme(ThemeId::Midnight as usize));
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::Look));
+    r.choose(Tab::Look, PanelTarget::Choose(Item::Accent, 4));
+    let (picked, kept) = (has("accent_from_theme=no"), has("theme=midnight"));
+    r.picture(out, "live-midnight-pink");
+    r.choose(Tab::Look, PanelTarget::Choose(Item::Accent, 0));
+    r.choose(Tab::Look, PanelTarget::Tab(Tab::Themes));
+    check("another accent can be picked for a theme", picked && kept, "");
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::About));
+    r.picture(out, "live-about");
+    let text = r.on_screen(r.panel(Tab::About).body);
+    for _ in 0..3 {
+        r.touch.down(0, (text.0, text.1 + 150));
+        r.touch.slide(0, (text.0, text.1 + 150), (text.0, text.1 - 150), 6);
+        r.touch.up(0);
+        pump(400);
+    }
+    r.picture(out, "live-about-scrolled");
+    let differs = std::fs::read(format!("{out}\\live-about.bmp")).ok() != std::fs::read(format!("{out}\\live-about-scrolled.bmp")).ok();
+    check("license and credits scroll", differs, "");
+    r.choose(Tab::About, PanelTarget::Tab(Tab::Themes));
+    r.choose(Tab::Themes, PanelTarget::UseTheme(0));
+
+    // --- a theme of one's own
+    r.choose(Tab::Themes, PanelTarget::EditTheme(1));
+    let recipe = Theme::new(ThemeId::Light, ACCENTS[0]).recipe();
+    let e = Editor::new("Light 2".into(), recipe, false, r.layout.width, r.layout.height, r.layout.scale);
+    let hue = e.knobs.iter().find(|(k, ..)| *k == Knob::Hue).unwrap().2;
+    let strength = e.knobs.iter().find(|(k, ..)| *k == Knob::Saturation).unwrap().2;
+    for (track, to) in [(hue, 0.55), (strength, 0.3)] {
+        let (from, y) = r.on_screen(track);
+        let to = r.at.left + (track.x + track.w * to) as i32;
+        r.touch.down(0, (from, y));
+        r.touch.slide(0, (from, y), (to, y), 12);
+        r.touch.up(0);
+        pump(200);
+    }
+    r.picture(out, "live-editor");
+    let save = r.on_screen(e.buttons.iter().find(|(t, _)| *t == EditTarget::Save).unwrap().1);
+    r.touch.tap(save);
+    pump(500);
+    r.own = 1;
+    let files = std::fs::read_dir(format!("{data}\\Bramble\\themes")).map(|d| d.count()).unwrap_or(0);
+    check("a theme can be made and is used", files == 1 && saved().contains("own_theme="), format!("{files} files; {:?}", saved().lines().find(|l| l.starts_with("own"))));
+    r.picture(out, "live-own-theme");
+    r.choose(Tab::Themes, PanelTarget::EditTheme(ThemeId::ALL.len()));
+    let e = Editor::new("x".into(), recipe, true, r.layout.width, r.layout.height, r.layout.scale);
+    let delete = r.on_screen(e.buttons.iter().find(|(t, _)| *t == EditTarget::Delete).unwrap().1);
+    r.touch.tap(delete);
+    pump(500);
+    r.own = 0;
+    let files = std::fs::read_dir(format!("{data}\\Bramble\\themes")).map(|d| d.count()).unwrap_or(9);
+    check("and deleted again", files == 0 && !saved().contains("own_theme="), files);
+
+    // --- sliders and switches
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::Trackpad));
+    r.drag(Tab::Trackpad, Item::PointerSpeed, 1.0);
+    check("dragging a slider to its end", has("pointer_speed=300"), saved().lines().find(|l| l.starts_with("pointer_speed")).unwrap_or(""));
+    r.choose(Tab::Trackpad, PanelTarget::Nudge(Item::PointerSpeed, false));
+    check("minus takes one step", has("pointer_speed=295"), "");
+    r.picture(out, "live-sliders");
+    r.choose(Tab::Trackpad, PanelTarget::Flip(Item::PadAway));
+    check("switches switch", has("hide_trackpad_in_text=on"), "");
+    r.choose(Tab::Trackpad, PanelTarget::Tab(Tab::Keys));
     let was = r.at;
-    r.choose(Tab::Keys, PanelTarget::Choose(Item::Height, 2));
+    r.drag(Tab::Keys, Item::Height, 0.6);
     r.sync(Mode::Full, true);
     check("a larger keyboard takes more room", r.at.top < was.top && work().bottom == r.at.top, format!("{} -> {}", show(was), show(r.at)));
-    r.choose(Tab::Keys, PanelTarget::Choose(Item::Height, 1));
+    r.drag(Tab::Keys, Item::Height, 0.334);
     r.sync(Mode::Full, true);
+    check("settings are saved", has("theme=modern") && has("height=100"), saved().lines().find(|l| l.starts_with("height")).unwrap_or(""));
     r.choose(Tab::Keys, PanelTarget::Close);
-    let saved = std::fs::read_to_string(format!("{data}\\Bramble\\settings.txt")).unwrap_or_default();
-    check("settings are saved", saved.contains("theme=modern") && saved.contains("height=medium"), saved.lines().count());
+
+    // --- the action bar
+    r.press(Control::Settings);
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::Keys));
+    r.choose(Tab::Keys, PanelTarget::Button(Button::Bar));
+    let tool = |name: &str| TOOLS.iter().position(|t| t.0 == name).unwrap() as u8;
+    let place = |r: &Rig, bar: &Bar, what: BarTarget| {
+        let p = BarPage::new(bar, r.layout.width, r.layout.height, r.layout.scale);
+        r.on_screen(match what {
+            BarTarget::Done => p.done,
+            BarTarget::Reset => p.reset,
+            BarTarget::Tool(t) => p.tiles().find(|x| x.0 == t).unwrap().1,
+        })
+    };
+    let mut bar = Bar::default();
+    for name in ["save", "emoji", "hide"] {
+        let at = place(&r, &bar, BarTarget::Tool(tool(name)));
+        r.touch.tap(at);
+        pump(200);
+        match name {
+            "save" => _ = bar.put(tool(name), false, 99),
+            "emoji" => bar.take(tool(name)),
+            _ => {} // always stays
+        }
+    }
+    let (from, to) = (place(&r, &bar, BarTarget::Tool(tool("save"))), place(&r, &bar, BarTarget::Tool(tool("select"))));
+    r.touch.down(0, from);
+    r.touch.slide(0, from, (to.0 - 12, to.1), 20);
+    r.picture(out, "live-bar");
+    r.touch.up(0);
+    pump(300);
+    bar.put(tool("save"), false, 0);
+    let want = format!("bar_left={}", Bar::write(&bar.left));
+    check("buttons can be added, removed and moved", has(&want), saved().lines().find(|l| l.starts_with("bar_left")).unwrap_or("not saved"));
+    let done = place(&r, &bar, BarTarget::Done);
+    r.touch.tap(done);
+    pump(600);
+    unsafe { _ = SetFocus(Some(edit)) };
+    r.bar = bar.clone();
+    r.sync(Mode::Full, true);
+    KEYS.take();
+    r.tap("Save");
+    pump(100);
+    let got: Vec<u32> = KEYS.take().iter().map(|k| k.0).collect();
+    check("a new button works", got == [0x11, 0x53], format!("{got:x?}"));
+
+    // --- buttons for whatever is playing
+    let player = Player::new(win)?;
+    player.play("Night Drive", "The Lanterns")?;
+    let shown = Instant::now();
+    pump(1500);
+    r.media = Playing::Yes;
+    r.sync(Mode::Full, true);
+    r.picture(out, "live-media");
+    let events = |want: i32| {
+        let t = Instant::now();
+        while PLAYER.load(Relaxed) != want && t.elapsed().as_millis() < 1500 {
+            pump(10);
+        }
+        PLAYER.load(Relaxed)
+    };
+    r.tap("Pause");
+    let one = events(1);
+    player.set(MediaPlaybackStatus::Paused)?;
+    pump(500);
+    r.media = Playing::Paused;
+    r.sync(Mode::Full, true);
+    r.picture(out, "live-media-paused");
+    r.tap("Play");
+    let two = events(101);
+    player.set(MediaPlaybackStatus::Playing)?;
+    pump(500);
+    r.media = Playing::Yes;
+    r.sync(Mode::Full, true);
+    r.tap("Next");
+    let three = events(10101);
+    check("music can be paused, played and skipped", (one, two, three) == (1, 101, 10101), format!("{one}, {two}, {three}; {:.1} s", shown.elapsed().as_secs_f32()));
+    let gone = r.key("Pause");
+    player.set(MediaPlaybackStatus::Closed)?;
+    drop(player);
+    pump(900);
+    r.media = Playing::Nothing;
+    r.sync(Mode::Full, true);
+    KEYS.take();
+    r.touch.tap(gone);
+    r.tap("Undo");
+    pump(100);
+    let got: Vec<u32> = KEYS.take().iter().map(|k| k.0).collect();
+    check("the buttons go when the music ends", got == [0x11, 0x5A], format!("{got:x?}"));
+    r.clear();
+    r.press(Control::Settings);
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::Keys));
+    r.choose(Tab::Keys, PanelTarget::Button(Button::Bar));
+    for what in [BarTarget::Reset, BarTarget::Done] {
+        let at = place(&r, &r.bar, what);
+        r.touch.tap(at);
+        pump(500);
+    }
+    r.bar = Bar::default();
+    r.sync(Mode::Full, true);
+    check("the bar can be reset", !saved().contains("bar_left"), "");
+
+    // --- the trackpad makes way for text boxes
+    unsafe { _ = SetFocus(Some(button)) };
+    pump(900);
+    r.sync(Mode::Full, true);
+    let with_pad = r.key("k");
+    unsafe { _ = SetFocus(Some(edit)) };
+    pump(1100);
+    r.sync(Mode::Full, false);
+    r.clear();
+    r.word("wide keys");
+    r.expect("the trackpad makes way for a text box", "wide keys");
+    r.picture(out, "live-pad-away");
+    r.press(Control::Trackpad);
+    r.sync(Mode::Full, true);
+    r.word("both");
+    r.expect("its button brings it back", "both");
+    unsafe { _ = SetFocus(Some(button)) };
+    pump(1100);
+    r.sync(Mode::Full, true);
+    KEYS.take();
+    r.touch.tap(with_pad);
+    pump(80);
+    let got: Vec<u32> = KEYS.take().iter().map(|k| k.0).collect();
+    check("it is there again after the text box", got == [0x4B], format!("{got:x?}"));
+    r.press(Control::Settings);
+    r.choose(Tab::Themes, PanelTarget::Tab(Tab::Trackpad));
+    r.choose(Tab::Trackpad, PanelTarget::Flip(Item::PadAway));
+    r.choose(Tab::Trackpad, PanelTarget::Close);
 
     // --- modes
     unsafe { _ = SetFocus(Some(edit)) }; // the clicks above moved it to the button
@@ -670,6 +1211,44 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     r.word("split ok");
     r.expect("typing in split mode", "split ok");
     r.picture(out, "live-split");
+    // The clipboard takes the place of the trackpad for a while, and the keys stay.
+    let newest = clips_of("beside").1;
+    if let Some(own) = Clipboard::save() {
+        Clipboard(Some("beside".encode_utf16().collect())).restore();
+        pump(400);
+        r.press(Control::Clipboard);
+        r.word("a ");
+        r.picture(out, "live-split-clipboard");
+        r.clip(&clips_of("beside").0, None, ClipTarget::Paste(newest));
+        pump(300);
+        r.word(" b");
+        r.expect("the clipboard and the split keys work side by side", "a beside b");
+        own.restore();
+        pump(300);
+    } else {
+        println!("SKIP pasting in split mode (the clipboard holds something that could not be put back)");
+    }
+    // The test window has moved since, to make room for a larger keyboard.
+    let b = frame(button);
+    let middle = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+    let clicks = CLICKS.load(Relaxed);
+    unsafe { _ = SetCursorPos(middle.0, middle.1) };
+    r.press(Control::Clipboard);
+    r.press(Control::Trackpad);
+    let left_button = r.on_screen(r.layout.pad.unwrap().left);
+    r.touch.tap(left_button);
+    pump(200);
+    check("the trackpad button brings the trackpad back", CLICKS.load(Relaxed) == clicks + 1, format!("{}; {}", CLICKS.load(Relaxed) - clicks, under_pointer()));
+    unsafe { _ = SetFocus(Some(edit)) };
+    r.press(Control::Clipboard);
+    r.press(Control::Clipboard);
+    let clicks = CLICKS.load(Relaxed);
+    unsafe { _ = SetCursorPos(middle.0, middle.1) };
+    r.touch.tap(left_button);
+    pump(200);
+    check("the clipboard's own button does so too", CLICKS.load(Relaxed) == clicks + 1, format!("{}; {}", CLICKS.load(Relaxed) - clicks, under_pointer()));
+    unsafe { _ = SetFocus(Some(edit)) };
+    pump(200);
     r.press(Control::Mode(Mode::Mini));
     pump(400);
     r.sync(Mode::Mini, true);
@@ -711,6 +1290,62 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     r.touch.tap(((p.left + p.right) / 2, (p.top + p.bottom) / 2));
     pump(300);
     check("tapping it brings the keyboard back", unsafe { IsWindowVisible(keyboard).as_bool() }, "");
+    // Holding it brings up a menu, where it can be hidden too.
+    let shows = |w: HWND| unsafe { IsWindowVisible(w).as_bool() };
+    r.press(Control::Hide);
+    let p = frame(pill);
+    let at = ((p.left + p.right) / 2, (p.top + p.bottom) / 2);
+    hold(&mut r, at, 750);
+    r.touch.up(0);
+    pump(200);
+    let items = menu_items();
+    check("holding it opens a menu", items.len() >= 4 && !shows(keyboard), format!("{} items", items.len()));
+    screen_picture(out, "live-menu", RECT { left: p.left - 420, top: p.top - 330, right: p.right, bottom: p.bottom });
+    if let Some(third) = items.get(2) {
+        r.touch.tap(((third.left + third.right) / 2, (third.top + third.bottom) / 2));
+    }
+    pump(400);
+    check("and there it can be hidden", !shows(pill) && !shows(keyboard) && has("round_button=off"), format!("menu closed: {}", menu_items().is_empty()));
+    let tray = |what: u32| unsafe { _ = PostMessageW(Some(keyboard), WM_APP + 2, WPARAM(1), LPARAM(what as isize)) };
+    tray(WM_LBUTTONUP);
+    pump(400);
+    let opened = shows(keyboard);
+    // Opened on purpose, so it stays when something else is tapped.
+    let b = frame(button);
+    r.touch.tap(((b.left + b.right) / 2, (b.top + b.bottom) / 2));
+    pump(1200);
+    check("the taskbar icon opens it, and then it stays", opened && shows(keyboard), "");
+    tray(WM_LBUTTONUP);
+    pump(1700);
+    check("the taskbar icon hides it again, all of it", !shows(keyboard) && !shows(pill), "");
+    let e = frame(edit);
+    r.touch.tap(((e.left + e.right) / 2, (e.top + e.bottom) / 2));
+    pump(900);
+    let opened = shows(keyboard);
+    pump(1200);
+    let stayed = shows(keyboard);
+    r.sync(Mode::Mini, true);
+    r.word("ok");
+    pump(100);
+    let typed = r.text();
+    pump(600);
+    let used = shows(keyboard);
+    check("without the button a text box still opens it", opened && stayed && used && typed.contains("ok"), format!("{opened} {stayed} {used} {typed:?}"));
+    r.clear();
+    let b = frame(button);
+    r.touch.tap(((b.left + b.right) / 2, (b.top + b.bottom) / 2));
+    let t = Instant::now();
+    while shows(keyboard) && t.elapsed().as_millis() < 2500 {
+        pump(10);
+    }
+    check("tapping something else closes it again", !shows(keyboard), format!("after {} ms", t.elapsed().as_millis()));
+    pump(1700);
+    tray(WM_LBUTTONUP);
+    pump(500);
+    r.sync(Mode::Mini, true);
+    unsafe { _ = SetFocus(Some(edit)) };
+    pump(300);
+
     r.press(Control::Hide);
     pump(1700);
     check("it stays hidden by itself", unsafe { !IsWindowVisible(keyboard).as_bool() }, "");
@@ -732,6 +1367,157 @@ fn run(exe: &str, out: &str, child: &mut Option<Child>) -> Result<()> {
     check("exits cleanly", ended.is_some_and(|s| s.success()), format!("{ended:?}"));
     check("desktop is fully restored", work() == before, show(work()));
     Ok(())
+}
+
+fn clips_of(text: &str) -> (Clips, u64) {
+    let mut clips = Clips::default();
+    clips.add(Body::Text(text.into()), 50);
+    let id = clips.list[0].id;
+    (clips, id)
+}
+
+/// Looks like a music player to Windows, but makes no sound.
+struct Player(SystemMediaTransportControls);
+
+impl Player {
+    fn new(window: HWND) -> Result<Self> {
+        let controls: SystemMediaTransportControls =
+            unsafe { windows::core::factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?.GetForWindow(window)? };
+        controls.SetIsEnabled(true)?;
+        controls.SetIsPlayEnabled(true)?;
+        controls.SetIsPauseEnabled(true)?;
+        controls.SetIsNextEnabled(true)?;
+        controls.ButtonPressed(&TypedEventHandler::new(|_, e: windows::core::Ref<SystemMediaTransportControlsButtonPressedEventArgs>| {
+            let value = match e.ok()?.Button()? {
+                SystemMediaTransportControlsButton::Pause => 1,
+                SystemMediaTransportControlsButton::Play => 100,
+                SystemMediaTransportControlsButton::Next => 10_000,
+                _ => 0,
+            };
+            PLAYER.fetch_add(value, Relaxed);
+            Ok(())
+        }))?;
+        Ok(Self(controls))
+    }
+    fn play(&self, title: &str, artist: &str) -> Result<()> {
+        let shown = self.0.DisplayUpdater()?;
+        shown.SetType(MediaPlaybackType::Music)?;
+        shown.MusicProperties()?.SetTitle(&title.into())?;
+        shown.MusicProperties()?.SetArtist(&artist.into())?;
+        shown.Update()?;
+        self.set(MediaPlaybackStatus::Playing)
+    }
+    fn set(&self, status: MediaPlaybackStatus) -> Result<()> {
+        self.0.SetPlaybackStatus(status)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        _ = self.0.SetIsEnabled(false);
+    }
+}
+
+/// Copies things, then uses the built-in clipboard.
+fn clipboard_page(r: &mut Rig, data: &str, out: &str) {
+    let lines: String = (0..4000).map(|i| format!("{i:04} The quick brown fox jumps over the lazy dog.\n")).collect();
+    let long = lines.replace('\n', "\r\n");
+    // Bramble knows the text from the copy test already. Numbers have to match its own.
+    let mut clips = Clips::default();
+    clips.add(Body::Text("two".into()), 50);
+    for text in ["ssh me@example.com -p 22 | tee ~/Log_1.txt", &long] {
+        Clipboard(Some(text.encode_utf16().collect())).restore();
+        clips.add(Body::Text(text.into()), 50);
+        pump(350);
+    }
+    picture_to_clipboard(320, 200);
+    pump(700);
+    let seen = ClipPage::new(&clips, r.side, r.layout.scale).cards.len();
+    // Pictures have a number too; an empty stand-in keeps the order.
+    clips.add(Body::Text("picture".into()), 50);
+    let id = |clips: &Clips, start: &str| clips.list.iter().find(|c| c.preview.starts_with(start)).unwrap().id;
+    let (command, large, picture) = (id(&clips, "ssh"), id(&clips, "0000"), id(&clips, "picture"));
+    println!("clips before the picture: {seen}");
+
+    r.press(Control::Clipboard);
+    r.picture(out, "live-clipboard");
+    r.clip(&clips, None, ClipTarget::Paste(command));
+    pump(200);
+    r.expect("a clip is pasted with one tap", "ssh me@example.com -p 22 | tee ~/Log_1.txt");
+    r.word("ok");
+    r.expect("and typing goes on", "ok");
+    let (x, y) = r.on_screen(r.layout.pad.unwrap().surface);
+    let (mut a, mut b) = (POINT::default(), POINT::default());
+    r.touch.down(0, (x, y));
+    r.touch.slide(0, (x, y), (x + 30, y), 6);
+    unsafe { _ = GetCursorPos(&mut a) };
+    r.touch.slide(0, (x + 30, y), (x + 80, y), 6);
+    unsafe { _ = GetCursorPos(&mut b) };
+    r.touch.up(0);
+    pump(100);
+    check("after that the trackpad is back", b.x > a.x + 15, format!("{} -> {}", a.x, b.x));
+
+    unsafe { SendMessageW(r.edit, 0x00C5, Some(WPARAM(4_000_000)), Some(LPARAM(0))) }; // no length limit
+    r.press(Control::Clipboard);
+    let t = Instant::now();
+    r.clip(&clips, None, ClipTarget::Paste(large));
+    pump(500);
+    let n = unsafe { SendMessageW(r.edit, WM_GETTEXTLENGTH, None, None) }.0 as usize;
+    check("a very long text is pasted whole", n == long.len(), format!("{n} of {} characters, {} ms", long.len(), t.elapsed().as_millis()));
+    r.clear();
+
+    r.press(Control::Clipboard);
+    r.clip(&clips, None, ClipTarget::Open(command));
+    r.picture(out, "live-clip-open");
+    r.clip(&clips, Some(command), ClipTarget::Pin(command));
+    let files = || std::fs::read_dir(format!("{data}\\Bramble\\clips")).map(|d| d.count()).unwrap_or(0);
+    let kept = files();
+    r.clip(&clips, Some(command), ClipTarget::Pin(command));
+    check("pinning keeps a clip on disk, unpinning removes it", (kept, files()) == (1, 0), format!("{kept} then {}", files()));
+    KEYS.take();
+    r.clip(&clips, Some(command), ClipTarget::TypeOut(command));
+    pump(1600);
+    let keys = KEYS.take().len();
+    let got = r.text();
+    check("a clip is typed out key by key", got == "ssh me@example.com -p 22 | tee ~/Log_1.txt" && keys >= 42, format!("{keys} keys, {got:?}"));
+    r.clear();
+    r.clip(&clips, Some(command), ClipTarget::Back);
+    r.clip(&clips, None, ClipTarget::Open(picture));
+    r.picture(out, "live-clip-picture");
+    KEYS.take();
+    r.clip(&clips, None, ClipTarget::Close);
+    r.press(Control::Clipboard);
+    r.clip(&clips, None, ClipTarget::Paste(picture));
+    pump(250);
+    let keys: Vec<u32> = KEYS.take().iter().map(|k| k.0).collect();
+    use windows::Win32::System::DataExchange::*;
+    let there = unsafe { IsClipboardFormatAvailable(8).is_ok() && IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("PNG"))).is_ok() };
+    check("a picture is put on the clipboard and pasted", there && keys == [0x11, 0x56], format!("{keys:x?}"));
+    r.clear();
+}
+
+/// Copies a picture the way a screenshot tool does.
+fn picture_to_clipboard(w: i32, h: i32) {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    let head = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+    let mut bytes = unsafe { std::slice::from_raw_parts((&raw const head).cast::<u8>(), 40) }.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            bytes.extend([(x * 255 / w) as u8, (y * 255 / h) as u8, 160, 255]);
+        }
+    }
+    unsafe {
+        if OpenClipboard(None).is_ok() {
+            _ = EmptyClipboard();
+            if let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), GlobalLock(m) as *mut u8, bytes.len());
+                _ = GlobalUnlock(m);
+                _ = SetClipboardData(8, Some(HANDLE(m.0)));
+            }
+            _ = CloseClipboard();
+        }
+    }
 }
 
 /// The user's clipboard text, put back after the copy test.
@@ -760,13 +1546,16 @@ impl Clipboard {
             Some(Self(text))
         }
     }
-    fn restore(self) {
+    fn restore(self) {}
+}
+impl Drop for Clipboard {
+    fn drop(&mut self) {
         use windows::Win32::System::DataExchange::*;
         use windows::Win32::System::Memory::*;
         unsafe {
             if OpenClipboard(None).is_ok() {
                 _ = EmptyClipboard();
-                if let Some(mut t) = self.0 {
+                if let Some(mut t) = self.0.take() {
                     t.push(0);
                     if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, t.len() * 2) {
                         std::ptr::copy_nonoverlapping(t.as_ptr(), GlobalLock(h) as *mut u16, t.len());

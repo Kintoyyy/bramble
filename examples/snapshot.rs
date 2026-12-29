@@ -1,13 +1,17 @@
 //! Renders the keyboard to PNG files without opening a window.
 //! Usage: cargo run --example snapshot -- <output folder>
 
-use bramble::layout::{Layout, Mode, Rect, window_size};
+use bramble::clips::{Body, ClipPage, Clips, Picture, Pixels};
+use bramble::editor::{Editor, Part};
+use bramble::bar::{Bar, BarPage, BarTarget};
+use bramble::hold::{Popup, others};
+use bramble::layout::{Playing, TOOLS, WheelPart, Layout, Mode, Rect, window_size};
 use bramble::mods::Mods;
 use bramble::motion::{Fx, Motion};
 use bramble::panel::Panel;
-use bramble::render::{Live, Look, Painter, Strip};
+use bramble::render::{ClipView, Live, Look, Painter, Strip};
 use bramble::settings::{Item, Settings, Tab};
-use bramble::theme::{Style, Theme, ThemeId};
+use bramble::theme::{ACCENTS, OwnTheme, Theme, ThemeId};
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -48,7 +52,9 @@ fn backdrop(rt: &ID2D1RenderTarget, w: f32, h: f32) -> Result<()> {
 
 enum Page<'a> {
     Keys(&'a Layout, Look, Live<'a>),
-    Settings(&'a Panel, &'a Settings),
+    Other(&'a dyn Fn(&ID2D1RenderTarget) -> Result<()>),
+    /// Something between the halves of the keyboard.
+    Beside(&'a Layout, Live<'a>, &'a dyn Fn(&ID2D1RenderTarget) -> Result<()>),
 }
 
 fn save(painter: &Painter, path: &str, (w, h): (i32, i32), page: Page) -> Result<()> {
@@ -62,24 +68,32 @@ fn save(painter: &Painter, path: &str, (w, h): (i32, i32), page: Page) -> Result
         let layer = || rt.CreateCompatibleRenderTarget(None, None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE);
         let window = layer()?;
         match page {
-            Page::Keys(l, look, live) => {
+            Page::Keys(..) | Page::Beside(..) => {
+                let (l, look, live, draw) = match page {
+                    Page::Keys(l, look, live) => (l, look, live, None),
+                    Page::Beside(l, live, draw) => (l, Look::default(), live, Some(draw)),
+                    Page::Other(_) => unreachable!(),
+                };
                 let base = layer()?;
                 base.BeginDraw();
                 painter.paint_base(&base, l, look)?;
                 base.EndDraw(None, None)?;
                 window.BeginDraw();
                 painter.paint_frame(&window, l, look, &base.GetBitmap()?, None, &live)?;
+                if let Some(draw) = draw {
+                    draw(&window)?;
+                }
             }
-            Page::Settings(p, s) => {
+            Page::Other(draw) => {
                 window.BeginDraw();
                 painter.paint_background(&window, Rect::new(0.0, 0.0, w as f32, h as f32), None)?;
-                painter.paint_panel(&window, p, s, None, None)?;
+                draw(&window)?;
             }
         }
         window.EndDraw(None, None)?;
         let picture = layer()?;
         picture.BeginDraw();
-        if matches!(painter.theme.style, Style::Frosted | Style::Clear) {
+        if painter.theme.style.glassy() {
             backdrop(&picture, w as f32, h as f32)?;
         }
         picture.DrawBitmap(&window.GetBitmap()?, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
@@ -107,36 +121,81 @@ fn save(painter: &Painter, path: &str, (w, h): (i32, i32), page: Page) -> Result
     }
 }
 
+/// A made-up picture for the clipboard: hills under an evening sky.
+fn picture() -> Body {
+    let (width, height) = (320u32, 200u32);
+    let mut data = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
+            let hill = 0.62 + 0.10 * (u * 7.0).sin() + 0.05 * (u * 17.0 + 1.0).sin();
+            let sun = ((u - 0.7).powi(2) * 2.56 + (v - 0.4).powi(2)).sqrt() < 0.09;
+            let (r, g, b) = match () {
+                _ if v > hill => (30.0 + 40.0 * (1.0 - v), 60.0 + 70.0 * (1.0 - v), 70.0),
+                _ if sun => (255.0, 226.0, 150.0),
+                _ => (70.0 + 180.0 * v * 1.4, 70.0 + 80.0 * v, 150.0 - 40.0 * v),
+            };
+            data.extend([b.min(255.0) as u8, g.min(255.0) as u8, r.min(255.0) as u8, 255]);
+        }
+    }
+    let small = Pixels { width, height, data }.into();
+    Body::Picture(Picture { png: vec![1].into(), width: 2560, height: 1600, small })
+}
+
 fn main() -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let out = std::env::args().nth(1).unwrap_or_else(|| ".".into());
-    let portrait = (1600, 2560);
-    let mut painter = Painter::new(Theme::new(ThemeId::Modern, 0x4C8DFF))?;
+    // "2/4" draws the second quarter, so that four of these can share the work.
+    let part = std::env::args().nth(2).and_then(|p| p.split_once('/').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())));
+    let (part, parts): (usize, usize) = part.unwrap_or((1, 1));
+    let (portrait, landscape) = ((1600, 2560), (2560, 1600));
+    let mut painter = Painter::new(Theme::new(ThemeId::Modern, ACCENTS[0]))?;
+    let mut own = vec![OwnTheme { name: "My Midnight".into(), recipe: Theme::new(ThemeId::Modern, ACCENTS[3]).recipe() }];
+    own[0].recipe.background = (0x0B1026, 1.0);
+    own[0].recipe.key = (0x27305C, 1.0);
+    own[0].recipe.special = (0x1A2145, 1.0);
+    own[0].recipe.accent = 0xF2B84B;
 
     let still = Fx::new(Motion::Off);
     let idle = Mods::default();
     fn calm<'a>(fx: &'a Fx, mods: &'a Mods) -> Live<'a> {
-        Live { fx, mods, caps: false, select: false, contacts: &[], pad_left: false, pad_right: false, strip: None, caption: None }
+        Live { fx, mods, caps: false, select: false, clips: false, contacts: &[], pad_left: false, pad_right: false, strip: None, popup: None, wheel: None, caption: None }
     }
-    for (i, theme) in ThemeId::ALL.into_iter().enumerate() {
-        let base = Settings::default().with(Item::Theme, i);
-        painter.use_settings(&base);
+    let mut clips = Clips::default();
+    let log = "Dec 30 09:14:02 web-1 nginx[812]: 10.0.0.7 - GET /health 200 0.002s\n".repeat(3000);
+    for text in [&log, "The meeting moved to 15:00, same room.", "ssh deploy@web-1.example.com -p 2222", "https://github.com/Kintoyyy/bramble"] {
+        clips.add(Body::Text(text.into()), 50);
+    }
+    clips.add(picture(), 50);
+    clips.add(Body::Text("docker compose pull\ndocker compose up -d --remove-orphans\ndocker compose logs -f --tail=100 web\n".into()), 50);
+    clips.list[3].file = Some("pinned.txt".into());
+
+    for (i, theme) in ThemeId::ALL.into_iter().enumerate().skip(part - 1).step_by(parts) {
+        let base = Settings::default().with(Item::Theme, i as i32);
+        painter.use_settings(&base, &own);
         let name = theme.name().to_lowercase();
-        let picture = |file: &str, s: Settings, screen: (i32, i32), nav: bool| {
+        let keys = |file: &str, s: Settings, screen: (i32, i32), nav: bool| {
             let size = window_size(&s, screen.0, screen.1, SCALE);
-            let l = Layout::new(&s, nav, size.0 as f32, size.1 as f32, SCALE);
+            let l = Layout::new(&s, nav, size.0 as f32, size.1 as f32, 1600.0, SCALE);
             save(&painter, &format!("{out}\\{name}-{file}.png"), size, Page::Keys(&l, Look::default(), calm(&still, &idle)))
         };
-        picture("full", base, portrait, false)?;
-        picture("landscape", base.with(Item::FunctionRow, 1), (2560, 1600), false)?;
-        picture("navigate", base, portrait, true)?;
-        picture("split", Settings { mode: Mode::Split, ..base }, portrait, false)?;
-        picture("mini", Settings { mode: Mode::Mini, ..base }, portrait, false)?;
-        picture("trackpad-below", base.with(Item::Place, 2), portrait, false)?;
+        let split = Settings { mode: Mode::Split, ..base.clone() };
+        keys("full", base.clone(), portrait, false)?;
+        // Half the size, for overviews.
+        let l = Layout::new(&base, false, 800.0, 255.0, 800.0, SCALE / 2.0);
+        save(&painter, &format!("{out}\\theme-{name}.png"), (800, 255), Page::Keys(&l, Look::default(), calm(&still, &idle)))?;
+        keys("full-landscape", base.clone(), landscape, false)?;
+        keys("navigate", base.clone(), portrait, true)?;
+        keys("split", split.clone(), portrait, false)?;
+        keys("split-landscape", split.clone(), landscape, false)?;
+        keys("split-no-trackpad", split.with(Item::Trackpad, 0), landscape, false)?;
+        keys("mini", Settings { mode: Mode::Mini, ..base.clone() }, portrait, false)?;
+        keys("trackpad-below", base.clone().with(Item::Place, 2).with(Item::FunctionRow, 1), portrait, false)?;
 
         // In use: typing with suggestions, a key going down, a finger on the pad.
         let size = window_size(&base, portrait.0, portrait.1, SCALE);
-        let l = Layout::new(&base, false, size.0 as f32, size.1 as f32, SCALE);
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let l = Layout::new(&base, false, w, h, 1600.0, SCALE);
         let mut fx = Fx::new(Motion::Lively);
         let last = l.keys.iter().position(|k| k.key.label == "s").unwrap();
         let (x, y) = l.keys[last].face.center();
@@ -154,11 +213,92 @@ fn main() -> Result<()> {
         };
         save(&painter, &format!("{out}\\{name}-typing.png"), size, Page::Keys(&l, Look::default(), live))?;
 
-        for tab in Tab::ALL {
-            let p = Panel::new(tab, size.0 as f32, size.1 as f32, SCALE);
-            let file = tab.title().to_lowercase();
-            save(&painter, &format!("{out}\\{name}-settings-{file}.png"), size, Page::Settings(&p, &base))?;
+        // Something plays, and a thumb is on the scroll strip.
+        let song = calm(&still, &idle);
+        for (file, mode, screen) in
+            [("media", Mode::Full, portrait), ("media-landscape", Mode::Full, landscape), ("media-split", Mode::Split, portrait), ("media-mini", Mode::Mini, portrait)]
+        {
+            let s = Settings { mode, media: Playing::Yes, ..base.clone() };
+            let size = window_size(&s, screen.0, screen.1, SCALE);
+            let l = Layout::new(&s, false, size.0 as f32, size.1 as f32, 1600.0, SCALE);
+            let track = l.pad.unwrap().wheel.unwrap().face;
+            let part = if mode == Mode::Split { WheelPart::Down } else { WheelPart::Track };
+            let live = Live { caption: Some("Night Drive \u{2013} The Lanterns"), wheel: Some((part, track.y + track.h * 0.6)), ..song };
+            save(&painter, &format!("{out}\\{name}-{file}.png"), size, Page::Keys(&l, Look::default(), live))?;
         }
+
+        // Keys that are held show their other characters.
+        for (file, mode, label, at) in [("hold", Mode::Full, "e", 1), ("hold-digit", Mode::Full, "4", 0), ("hold-mini", Mode::Mini, "o", 0)] {
+            let s = Settings { mode, ..base.clone() };
+            let size = window_size(&s, portrait.0, portrait.1, SCALE);
+            let l = Layout::new(&s, false, size.0 as f32, size.1 as f32, 1600.0, SCALE);
+            let k = l.keys.iter().find(|k| k.key.label == label).unwrap();
+            let mut popup = Popup::new(&others(&k.key, false, false), k.face, l.width, SCALE);
+            popup.chosen = Some(at);
+            let live = Live { popup: Some(&popup), ..calm(&still, &idle) };
+            save(&painter, &format!("{out}\\{name}-{file}.png"), size, Page::Keys(&l, Look::default(), live))?;
+        }
+
+        let page = |file: &str, draw: &dyn Fn(&ID2D1RenderTarget) -> Result<()>| {
+            save(&painter, &format!("{out}\\{name}-{file}.png"), size, Page::Other(draw))
+        };
+        for tab in Tab::ALL {
+            let mut p = Panel::new(tab, own.len(), w, h, SCALE);
+            p.show_theme(i);
+            let file = format!("settings-{}", tab.title().to_lowercase());
+            page(&file, &|rt| painter.paint_panel(rt, &p, &base, &own, None, None))?;
+        }
+        // As small as the floating keyboard gets with a page open.
+        for tab in [Tab::About, Tab::Trackpad, Tab::Themes] {
+            let p = Panel::new(tab, own.len(), 850.0, 650.0, SCALE);
+            let draw = |rt: &ID2D1RenderTarget| painter.paint_panel(rt, &p, &base, &own, None, None);
+            save(&painter, &format!("{out}\\{name}-small-{}.png", tab.title().to_lowercase()), (850, 650), Page::Other(&draw))?;
+        }
+        let mut bar = Bar::default();
+        page("bar", &|rt| painter.paint_bar_page(rt, &BarPage::new(&bar, w, h, SCALE), None, None))?;
+        let save_tool = TOOLS.iter().position(|t| t.0 == "save").unwrap() as u8;
+        bar.put(save_tool, false, 3);
+        let mut moving = BarPage::new(&bar, w, h, SCALE);
+        let (_, r) = moving.left[3];
+        moving.lifted = Some((save_tool, r.center().0 + 12.0, r.center().1 + 10.0));
+        page("bar-drag", &|rt| painter.paint_bar_page(rt, &moving, None, None))?;
+        let small = BarPage::new(&bar, 850.0, 650.0, SCALE);
+        let draw = |rt: &ID2D1RenderTarget| painter.paint_bar_page(rt, &small, Some(BarTarget::Tool(0)), Some("The bar is full. Remove a button first."));
+        save(&painter, &format!("{out}\\{name}-small-bar.png"), (850, 650), Page::Other(&draw))?;
+
+        let show = |p: &ClipPage, rt: &ID2D1RenderTarget| {
+            painter.paint_clips(rt, &ClipView { page: p, clips: &clips, pressed: None, large: None, typing: false, on: true })
+        };
+        // In the place of the trackpad.
+        for (file, mode, screen, place, open) in [
+            ("clipboard", Mode::Full, portrait, 0, 0),
+            ("clipboard-text", Mode::Full, portrait, 0, 1),
+            ("clipboard-picture", Mode::Full, landscape, 0, 2),
+            ("clipboard-landscape", Mode::Full, landscape, 0, 0),
+            ("clipboard-below", Mode::Full, portrait, 2, 0),
+            ("clipboard-mini", Mode::Mini, portrait, 0, 0),
+            ("split-clipboard", Mode::Split, portrait, 0, 0),
+            ("split-clipboard-open", Mode::Split, portrait, 0, 3),
+            ("split-clipboard-landscape", Mode::Split, landscape, 0, 0),
+        ] {
+            let s = Settings { mode, clips: true, ..base.clone() }.with(Item::Place, place);
+            let size = window_size(&s, screen.0, screen.1, SCALE);
+            let l = Layout::new(&s, false, size.0 as f32, size.1 as f32, 1600.0, SCALE);
+            let mut p = ClipPage::new(&clips, l.side.unwrap(), SCALE);
+            p.open = match open {
+                1 => clips.list.iter().find(|c| c.note.contains("3,000")).map(|c| c.id),
+                2 => clips.list.iter().find(|c| c.body.is_picture()).map(|c| c.id),
+                3 => clips.list.first().map(|c| c.id),
+                _ => None,
+            };
+            p.fit(&clips, l.side.unwrap(), SCALE);
+            p.scroll.at = if open == 1 { p.scroll.max * 0.3 } else { 0.0 };
+            let live = Live { clips: true, ..calm(&still, &idle) };
+            save(&painter, &format!("{out}\\{name}-{file}.png"), size, Page::Beside(&l, live, &|rt| show(&p, rt)))?;
+        }
+        let mut e = Editor::new(own[0].name.clone(), painter.theme.recipe(), true, w, h, SCALE);
+        e.choose(Part::Key);
+        page("editor", &|rt| painter.paint_editor(rt, &e, None))?;
     }
     Ok(())
 }

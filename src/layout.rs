@@ -1,8 +1,10 @@
 //! Key definitions and geometry. All coordinates are physical pixels.
 
 use crate::aim::Aim;
+use crate::bar::Bar;
+use crate::clips::LEAST_W;
 use crate::mods::Mod;
-use crate::settings::{Item, Place, Settings};
+use crate::settings::{Item, Place, Settings, Side};
 
 /// Windows virtual-key codes used by the layout.
 pub mod vk {
@@ -68,6 +70,7 @@ pub enum Control {
     Mode(Mode),
     Trackpad,
     Navigate,
+    Clipboard,
     Settings,
 }
 
@@ -154,6 +157,7 @@ const SELECT: Key = icon("\u{E8AC}", "Select", Action::Select);
 const COPY: Key = chord("\u{E8C8}", "Copy", &[CTRL, vk::INSERT]);
 const PASTE: Key = chord("\u{E77F}", "Paste", &[SHIFT, vk::INSERT]);
 const STOP: Key = chord("\u{E71A}", "Stop (Ctrl+C)", &[CTRL, c(b'C')]).func_chord("^D", &[CTRL, c(b'D')]);
+const CLIPBOARD: Key = control("\u{F0E3}", "Clipboard", Control::Clipboard);
 const NAVIGATE: Key = control("\u{E7C2}", "Navigate", Control::Navigate);
 const TRACKPAD: Key = control("pad", "Trackpad", Control::Trackpad);
 const SETTINGS: Key = control("\u{E713}", "Settings", Control::Settings);
@@ -162,22 +166,67 @@ const FULL: Key = control("full", "Full keyboard", Control::Mode(Mode::Full));
 const SPLIT: Key = control("split", "Split keyboard", Control::Mode(Mode::Split));
 const MINI: Key = control("mini", "Mini keyboard", Control::Mode(Mode::Mini));
 
-pub const BAR_LEFT: &[Key] = &[
-    SELECT,
-    COPY,
-    PASTE,
-    chord("\u{E8C6}", "Cut", &[CTRL, c(b'X')]),
-    chord("\u{E8B3}", "Select all", &[CTRL, c(b'A')]),
-    chord("\u{E81C}", "Clipboard history", &[WIN, c(b'V')]),
-    chord("\u{E7A7}", "Undo", &[CTRL, c(b'Z')]),
-    chord("\u{E7A6}", "Redo", &[CTRL, c(b'Y')]),
-    STOP,
-    chord("\u{E76E}", "Emoji", &[WIN, vk::OEM_PERIOD]),
-    chord("\u{E7C4}", "Switch app", &[ALT, vk::TAB]),
+const PREVIOUS: Key = icon("\u{E892}", "Previous", Action::Key(vk::MEDIA_PREV));
+const PLAY: Key = icon("\u{E768}", "Play", Action::Key(vk::MEDIA_PLAY));
+const PAUSE: Key = icon("\u{E769}", "Pause", Action::Key(vk::MEDIA_PLAY));
+const NEXT: Key = icon("\u{E893}", "Next", Action::Key(vk::MEDIA_NEXT));
+const QUIETER: Key = icon("\u{E993}", "Quieter", Action::Key(vk::VOLUME_DOWN));
+const LOUDER: Key = icon("\u{E995}", "Louder", Action::Key(vk::VOLUME_UP));
+
+/// Everything that can be on the action bar, with its name in the settings file. Which ones are
+/// there to begin with is up to `Bar`.
+pub const TOOLS: &[(&str, Key)] = &[
+    ("select", SELECT),
+    ("copy", COPY),
+    ("paste", PASTE),
+    ("clipboard", CLIPBOARD),
+    ("screenshot", chord("\u{E722}", "Screenshot", &[WIN, SHIFT, c(b'S')])),
+    ("cut", chord("\u{E8C6}", "Cut", &[CTRL, c(b'X')])),
+    ("select_all", chord("\u{E8B3}", "Select all", &[CTRL, c(b'A')])),
+    ("undo", chord("\u{E7A7}", "Undo", &[CTRL, c(b'Z')])),
+    ("redo", chord("\u{E7A6}", "Redo", &[CTRL, c(b'Y')])),
+    ("stop", STOP),
+    ("emoji", chord("\u{E76E}", "Emoji", &[WIN, vk::OEM_PERIOD])),
+    ("switch_app", chord("\u{E7C4}", "Switch app", &[ALT, vk::TAB])),
+    ("navigate", NAVIGATE),
+    ("full", FULL),
+    ("split", SPLIT),
+    ("mini", MINI),
+    ("trackpad", TRACKPAD),
+    ("settings", SETTINGS),
+    ("hide", HIDE),
+    ("esc", icon("Esc", "Escape", Action::Key(vk::ESCAPE))),
+    ("tab", icon("Tab", "Tab key", Action::Key(vk::TAB))),
+    ("find", chord("\u{E721}", "Find", &[CTRL, c(b'F')])),
+    ("save", chord("\u{E74E}", "Save", &[CTRL, c(b'S')])),
+    ("new_tab", chord("\u{E710}", "New tab", &[CTRL, c(b'T')])),
+    ("reload", icon("\u{E72C}", "Reload", Action::Key(vk::F1 + 4))),
+    ("full_screen", icon("\u{E740}", "Full screen", Action::Key(vk::F1 + 10))),
+    ("zoom_out", chord("\u{E71F}", "Zoom out", &[CTRL, vk::OEM_MINUS])),
+    ("zoom_in", chord("\u{E8A3}", "Zoom in", &[CTRL, vk::OEM_PLUS])),
+    ("desktop", chord("\u{E7F4}", "Desktop", &[WIN, c(b'D')])),
+    ("files", chord("\u{EC50}", "Files", &[WIN, c(b'E')])),
+    ("run", chord("\u{E756}", "Run", &[WIN, c(b'R')])),
+    ("dictate", chord("\u{E720}", "Dictate", &[WIN, c(b'H')])),
+    ("previous", PREVIOUS),
+    ("play", PLAY),
+    ("next", NEXT),
+    ("mute", icon("\u{E74F}", "Mute", Action::Key(vk::VOLUME_MUTE))),
+    ("quieter", QUIETER),
+    ("louder", LOUDER),
 ];
-pub const BAR_RIGHT: &[Key] = &[NAVIGATE, FULL, SPLIT, MINI, TRACKPAD, SETTINGS, HIDE];
+
+/// Whether something is playing, which brings its buttons to the action bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Playing {
+    #[default]
+    Nothing,
+    Paused,
+    Yes,
+}
+
 /// The mini keyboard has no room for Esc and Tab among its keys.
-pub const MINI_LEFT: &[Key] = &[wide("Esc", vk::ESCAPE, 1.0), wide("Tab", vk::TAB, 1.0), SELECT, COPY, PASTE, STOP];
+pub const MINI_LEFT: &[Key] = &[wide("Esc", vk::ESCAPE, 1.0), wide("Tab", vk::TAB, 1.0), SELECT, COPY, PASTE, CLIPBOARD, STOP];
 pub const MINI_RIGHT: &[Key] = &[NAVIGATE, FULL, SPLIT, TRACKPAD, SETTINGS, HIDE];
 
 // ---- keys ----------------------------------------------------------------
@@ -284,8 +333,76 @@ pub const FULL_ROWS: [&[Key]; 5] = [
         RIGHT,
     ],
 ];
-/// Where each row is cut in split mode. The bottom row is cut through the space bar.
-const SPLIT_AT: [usize; 5] = [7, 6, 6, 6, 4];
+
+const fn letter(label: &'static str) -> Key {
+    key(label, "", label.as_bytes()[0] as u16 - 32)
+}
+fn letter_of(c: char) -> Key {
+    FULL_ROWS.iter().flat_map(|r| r.iter()).find(|k| k.char() == Some(c)).copied().unwrap_or(SPLIT_LEFT[4][3])
+}
+/// Key `i` of row `row` on the full keyboard.
+const fn same(row: usize, i: usize) -> Key {
+    FULL_ROWS[row][i]
+}
+
+/// The two halves of the split keyboard, for the thumbs of the hands that hold the tablet.
+///
+/// Every key is where fingers expect it: the rows are offset from each other exactly as on the
+/// full keyboard, which leaves the inner edges ragged. Only the keys at the outer edges are
+/// narrower, to bring the letters within reach. What has no room is on the Fn layer.
+pub const SPLIT_LEFT: [&[Key]; 5] = [
+    &[
+        wide("Esc", vk::ESCAPE, 0.75).func_chord("C-A-D", &[CTRL, ALT, vk::END]),
+        Key { units: 0.75, ..same(0, 1) },
+        same(0, 2), same(0, 3), same(0, 4), same(0, 5), same(0, 6),
+    ],
+    &[wide("Tab", vk::TAB, 1.25), same(1, 1), same(1, 2), same(1, 3), same(1, 4), same(1, 5)],
+    &[wide("Caps", vk::CAPITAL, 1.5), letter("a"), letter("s"), letter("d"), letter("f"), letter("g")],
+    &[modifier("\u{E752}", Mod::Shift, 2.0), letter("z"), letter("x"), letter("c"), letter("v"), letter("b")],
+    &[
+        modifier("Ctrl", Mod::Ctrl, 1.0),
+        modifier("Fn", Mod::Fn, 1.0),
+        modifier(WIN_LOGO, Mod::Win, 1.0),
+        modifier("Alt", Mod::Alt, 1.0).func("Menu", vk::APPS),
+        wide("", vk::SPACE, 3.0),
+    ],
+];
+pub const SPLIT_RIGHT: [&[Key]; 5] = [
+    &[same(0, 7), same(0, 8), same(0, 9), same(0, 10), same(0, 11), same(0, 12), same(0, 13)],
+    &[
+        same(1, 6),
+        letter("u"),
+        same(1, 8),
+        letter("o"),
+        same(1, 10),
+        key("[", "{", vk::OEM_4).func("]", vk::OEM_6),
+        wide("\u{E750}", vk::BACK, 1.25).func("Del", vk::DELETE),
+    ],
+    &[
+        letter("h"),
+        letter("j"),
+        letter("k").func("ScrLk", vk::SCROLL),
+        letter("l").func("Pause", vk::PAUSE),
+        same(2, 10),
+        same(2, 11),
+        wide("\u{E751}", vk::RETURN, 1.0),
+    ],
+    &[
+        letter("n"),
+        letter("m"),
+        same(3, 8),
+        same(3, 9),
+        key("/", "?", vk::OEM_2).func("\\", vk::OEM_5),
+        modifier("\u{E752}", Mod::Shift, 1.5),
+    ],
+    &[wide("", vk::SPACE, 3.25), LEFT, DOWN, UP, RIGHT],
+];
+/// How many keys wide the halves are, and how far in each row of the right half starts.
+const SPLIT_UNITS: [f32; 2] = [7.0, 7.25];
+const SPLIT_INDENT: [[f32; 5]; 2] = [[0.0; 5], [0.25, 0.0, 0.25, 0.75, 0.0]];
+/// Where the rows that both halves share are cut.
+const FUNCTION_CUT: usize = 6;
+const NAV_CUT: usize = 3;
 
 /// Phone-style keyboard: symbols share the letter keys and are reached with Fn.
 pub const MINI_ROWS: [&[Key]; 5] = [
@@ -466,6 +583,34 @@ pub struct Pad {
     pub surface: Rect,
     pub left: Rect,
     pub right: Rect,
+    pub wheel: Option<Wheel>,
+}
+
+/// The slim strip for scrolling with one thumb: slide along it, or hold one of its ends.
+#[derive(Clone, Copy, Debug)]
+pub struct Wheel {
+    pub face: Rect,
+    /// Wider than what is drawn, right to the edge.
+    pub hit: Rect,
+    pub up: Rect,
+    pub down: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelPart {
+    Up,
+    Track,
+    Down,
+}
+
+impl Wheel {
+    fn part(&self, y: f32) -> WheelPart {
+        match () {
+            _ if y < self.up.bottom() => WheelPart::Up,
+            _ if y >= self.down.y => WheelPart::Down,
+            _ => WheelPart::Track,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -478,6 +623,7 @@ pub enum Target {
     Pad,
     PadLeft,
     PadRight,
+    Wheel(WheelPart),
 }
 
 #[derive(Clone, Debug)]
@@ -486,6 +632,9 @@ pub struct Layout {
     pub nav: bool,
     pub width: f32,
     pub height: f32,
+    /// The short side of the screen. It decides how wide the keys are, so that they are the
+    /// same whichever way the tablet is held.
+    short: f32,
     pub scale: f32,
     /// Space between keys in pixels.
     pub gap: f32,
@@ -494,8 +643,12 @@ pub struct Layout {
     pub rows: Vec<Rect>,
     /// Where word suggestions go, over the left part of the action bar.
     pub strip: Rect,
-    /// Free part of the action bar, where the name of a pressed button is shown.
+    /// Free part of the action bar, where the name of a pressed button or a song is shown.
     pub caption: Rect,
+    /// Where the clipboard is while it is open: in the place of the trackpad.
+    pub side: Option<Rect>,
+    /// The part with the buttons for whatever is playing; empty if nothing is.
+    pub media: Rect,
     pub grip: Option<Rect>,
     pub resize: Option<Rect>,
     pub pad: Option<Pad>,
@@ -504,25 +657,34 @@ pub struct Layout {
 const BAR_H: f32 = 52.0;
 const FUNCTION_H: f32 = 0.68;
 const PAD_BELOW_H: f32 = 220.0;
+/// How much wider the trackpad may get when the tablet is held sideways.
+const PAD_EXTRA_W: f32 = 300.0;
 const MINI_PAD_H: f32 = 176.0;
 const MINI_BAR_H: f32 = 46.0;
+/// Width of a letter on the split keyboard, about what it is on the full one next to its
+/// trackpad. A thumb reaches all of them without moving the hand.
+const SPLIT_KEY_W: f32 = 64.0;
+/// What stays free between the halves, however large they are.
+const SPLIT_MIDDLE_W: f32 = 176.0;
 /// The strip under the mini keyboard that moves and resizes it.
+/// Slim, but its touchable area is wider.
+const WHEEL_W: f32 = 28.0;
 const HANDLE_H: f32 = 26.0;
-pub const MINI_DEFAULT: (i32, i32) = (640, 360);
-pub const MINI_MIN: (i32, i32) = (500, 280);
+pub const MINI_DEFAULT: (i32, i32) = (680, 370);
+pub const MINI_MIN: (i32, i32) = (520, 280);
 pub const MINI_MAX: (i32, i32) = (1100, 620);
 
 /// Window size in pixels. Docked modes always span the full width.
 pub fn window_size(s: &Settings, screen_w: i32, screen_h: i32, scale: f32) -> (i32, i32) {
-    let pad = s.on(Item::Trackpad);
+    let pad = s.on(Item::Trackpad) || s.clips;
     if s.mode == Mode::Mini {
         let (w, h) = s.mini_size.unwrap_or(MINI_DEFAULT);
-        let h = h as f32 + if pad { MINI_PAD_H } else { 0.0 };
+        let h = h as f32 + if pad { MINI_PAD_H * s.pad_size() } else { 0.0 };
         return (((w as f32 * scale) as i32).min(screen_w), ((h * scale) as i32).min(screen_h));
     }
     let rows = 5.0 + if s.on(Item::FunctionRow) { FUNCTION_H } else { 0.0 };
-    let below = if pad && s.mode == Mode::Full && s.place() == Place::Below { PAD_BELOW_H } else { 0.0 };
-    let height = BAR_H + rows * s.row_height() + s.gap() + below;
+    let below = if pad && s.mode == Mode::Full && s.place() == Place::Below { PAD_BELOW_H * s.pad_size() } else { 0.0 };
+    let height = BAR_H + rows * s.row_height() + s.gap() + below + s.lift();
     // However large the keys, leave most of the screen to the apps.
     (screen_w, ((height * scale).round() as i32).min(screen_h * 55 / 100))
 }
@@ -537,7 +699,8 @@ pub fn repeats(action: Action) -> bool {
     match action {
         Action::Key(code) => {
             !matches!(code, vk::CAPITAL | vk::ESCAPE | vk::APPS | vk::SNAPSHOT)
-                && !(vk::VOLUME_MUTE..=vk::MEDIA_PLAY).contains(&code)
+                && code != vk::VOLUME_MUTE
+                && !(vk::MEDIA_NEXT..=vk::MEDIA_PLAY).contains(&code)
         }
         Action::Chord(keys) => {
             matches!(keys, [SHIFT, vk::TAB] | [CTRL, vk::OEM_PLUS | vk::OEM_MINUS])
@@ -546,25 +709,37 @@ pub fn repeats(action: Action) -> bool {
     }
 }
 
+fn own_each<'a>(rows: &[&'a [Key]], part: impl Fn(&'a [Key]) -> &'a [Key]) -> Vec<Vec<Key>> {
+    rows.iter().map(|r| part(r).to_vec()).collect()
+}
+
+fn own(rows: &[&[Key]]) -> Vec<Vec<Key>> {
+    own_each(rows, |r| r)
+}
+
 /// How far a finger typically lands from where it was meant to, in keys.
 const SPREAD: f32 = 0.42;
 /// Letters further away than this are not worth considering.
 const NEAR: f32 = 1.7;
 
 impl Layout {
-    pub fn new(s: &Settings, nav: bool, width: f32, height: f32, scale: f32) -> Self {
+    /// `short` is the short side of the screen.
+    pub fn new(s: &Settings, nav: bool, width: f32, height: f32, short: f32, scale: f32) -> Self {
         let empty = Rect::default();
         let mut l = Self {
             mode: s.mode,
             nav,
             width,
             height,
+            short,
             scale,
             gap: (s.gap() * scale).round(),
             keys: Vec::new(),
             rows: Vec::new(),
             strip: empty,
             caption: empty,
+            media: empty,
+            side: None,
             grip: None,
             resize: None,
             pad: None,
@@ -578,13 +753,34 @@ impl Layout {
         l
     }
 
+    /// A few keys in `area`, to show what a theme looks like.
+    pub fn sample(area: Rect, scale: f32, large: bool) -> Self {
+        let gap = (if large { 6.0 } else { 4.0 } * scale).round();
+        let mut l = Self::new(&Settings::default().with(Item::Trackpad, 0), false, 1.0, 1.0, 1.0, scale);
+        (l.gap, l.pad) = (gap, None);
+        l.keys.clear();
+        l.rows.clear();
+        let enter = wide("\u{E751}", vk::RETURN, 1.5);
+        let shift = modifier("\u{E752}", Mod::Shift, 1.5);
+        let rows: Vec<Vec<Key>> = if large {
+            vec![
+                "qwerty".chars().map(letter_of).collect(),
+                vec![shift, letter("s"), letter("d"), letter("f"), enter],
+                vec![modifier("Fn", Mod::Fn, 1.0), same(3, 8), wide("", vk::SPACE, 3.0), wide("\u{E750}", vk::BACK, 1.0)],
+            ]
+        } else {
+            vec!["qwert".chars().map(letter_of).collect(), vec![shift, wide("", vk::SPACE, 2.0), enter]]
+        };
+        l.place(&rows, &vec![1.0; rows.len()], area, Zone::Keys);
+        l
+    }
+
     fn px(&self, dip: f32) -> f32 {
         (dip * self.scale).round()
     }
 
     /// The rows for this page, with their relative heights.
     fn page(&self, s: &Settings) -> (Vec<Vec<Key>>, Vec<f32>, Zone) {
-        let own = |rows: &[&[Key]]| rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>();
         if self.nav {
             return (own(&NAV_ROWS), vec![1.0; 5], Zone::Nav);
         }
@@ -599,102 +795,148 @@ impl Layout {
         (rows, weights, Zone::Keys)
     }
 
+    /// The same for the two halves of the split keyboard.
+    fn split_page(&self, s: &Settings) -> ([Vec<Vec<Key>>; 2], Vec<f32>, Zone) {
+        let cut = |rows: &[&[Key]], at: usize| [own_each(rows, |r| &r[..at]), own_each(rows, |r| &r[at..])];
+        if self.nav {
+            return (cut(&NAV_ROWS, NAV_CUT), vec![1.0; 5], Zone::Nav);
+        }
+        let mut halves = [own(&SPLIT_LEFT), own(&SPLIT_RIGHT)];
+        let mut weights = vec![1.0; 5];
+        if s.on(Item::FunctionRow) {
+            // What comes after F12 is on the Fn layer.
+            halves[0].insert(0, FUNCTION_ROW[..FUNCTION_CUT].to_vec());
+            halves[1].insert(0, FUNCTION_ROW[FUNCTION_CUT..12].to_vec());
+            weights.insert(0, FUNCTION_H);
+        }
+        (halves, weights, Zone::Keys)
+    }
+
+    /// What goes on the action bar: on the left, for media, and on the right.
+    fn bar_keys(&self, s: &Settings) -> [Vec<Key>; 3] {
+        let small = self.mode == Mode::Mini;
+        let keys = |side: &[u8]| side.iter().map(|t| TOOLS[*t as usize].1).collect::<Vec<_>>();
+        let (mut left, mut right) = (keys(&s.bar.left), keys(&s.bar.right));
+        if small && s.bar == Bar::default() {
+            (left, right) = (MINI_LEFT.to_vec(), MINI_RIGHT.to_vec());
+        } else if small {
+            // Its own keys come first; the button for this mode would do nothing.
+            let own = &MINI_LEFT[..2];
+            let more = |k: &Key| k.action != MINI.action && own.iter().all(|o| o.action != k.action);
+            left = own.iter().copied().chain(left.into_iter().filter(more)).collect();
+            right.retain(more);
+        }
+        if self.mode != Mode::Full && !left.iter().chain(&right).any(|k| k.action == FULL.action) {
+            right.insert(0, FULL); // the way back
+        }
+        let toggle = if s.media == Playing::Yes { PAUSE } else { PLAY };
+        let mut media = match s.media {
+            Playing::Nothing => vec![],
+            _ if small => vec![toggle, NEXT],
+            _ => vec![toggle, NEXT, QUIETER, LOUDER],
+        };
+        media.retain(|k| !left.iter().chain(&right).any(|x| x.action == k.action));
+        [left, media, right]
+    }
+
     /// Takes the action bar off the top and returns the rest.
-    fn build_bar(&mut self, all: Rect, left: &[Key], right: &[Key], h: f32) -> Rect {
-        // Select, Copy and Paste stay within reach while suggestions show. Where that leaves
-        // too little room, the buttons on the right make way too, except Hide.
-        let first = left.iter().position(|k| k.name == PASTE.name).unwrap() + 1;
-        let last = if h == MINI_BAR_H { right.len() - 1 } else { 0 };
-        let h = self.px(h);
-        let n = (left.len() + right.len()) as f32;
+    fn build_bar(&mut self, s: &Settings, all: Rect) -> Rect {
+        let small = self.mode == Mode::Mini;
+        let [mut left, mut media, right] = self.bar_keys(s);
         let side = self.px(4.0);
-        let each = self.px(56.0).min(((all.w - 2.0 * side) / n).floor());
-        let (lw, rw) = (each * left.len() as f32, each * right.len() as f32);
-        let right_x = all.right() - side - rw;
-        for (keys, x0) in [(left, all.x + side), (right, right_x)] {
+        let room = all.w - 2.0 * side;
+        // Buttons get smaller only up to a point; then the last ones on the left have to go.
+        let most = ((room / self.px(47.0)) as usize).max(if small { 13 } else { 0 });
+        left.truncate(most.saturating_sub(media.len() + right.len()));
+        let spare = room - self.px(56.0) * (left.len() + media.len() + right.len()) as f32;
+        if !media.is_empty() && !small && spare >= self.px(56.0) && !left.iter().chain(&right).any(|k| k.action == PREVIOUS.action) {
+            media.insert(0, PREVIOUS);
+        }
+        // The first few on the left stay within reach while suggestions show. Where there is
+        // little room, the buttons on the right make way too, except the last one, Hide.
+        let first = left.len().min(if small { 5 } else { 4 });
+        let h = self.px(if small { MINI_BAR_H } else { BAR_H });
+        let n = left.len() + media.len() + right.len();
+        let each = self.px(56.0).min((room / n as f32).floor());
+        let wide = |keys: &[Key]| each * keys.len() as f32;
+        let right_x = all.right() - side - wide(&right);
+        let media_x = right_x - wide(&media);
+        for (keys, x0) in [(&left, all.x + side), (&media, media_x), (&right, right_x)] {
             for (i, k) in keys.iter().enumerate() {
                 let hit = Rect::new(x0 + each * i as f32, all.y, each, h);
                 let face = Rect::new(hit.x + self.px(2.0), hit.y + self.px(5.0), hit.w - self.px(4.0), h - self.px(8.0));
-                self.keys.push(PlacedKey { key: *k, zone: Zone::Bar, face, hit, left_half: x0 < right_x });
+                self.keys.push(PlacedKey { key: *k, zone: Zone::Bar, face, hit, left_half: x0 < media_x });
             }
         }
-        let free_x = all.x + side + lw;
-        self.caption = Rect::new(free_x, all.y, right_x - free_x, h);
+        self.media = Rect::new(media_x, all.y, wide(&media), h);
+        let free_x = all.x + side + wide(&left);
+        self.caption = Rect::new(free_x, all.y, media_x - free_x, h);
         let strip_x = all.x + side + each * first as f32;
-        self.strip = Rect::new(strip_x, all.y, right_x + each * last as f32 - strip_x, h);
+        let strip_end = if small { all.right() - side - each } else { media_x };
+        self.strip = Rect::new(strip_x, all.y, strip_end - strip_x, h);
         Rect::new(all.x, all.y + h, all.w, all.h - h)
     }
 
     fn build_full(&mut self, s: &Settings, all: Rect) {
-        let mut area = self.build_bar(all, BAR_LEFT, BAR_RIGHT, BAR_H);
-        if s.on(Item::Trackpad) {
+        // Sideways, everything keeps its size and moves to the middle. Only a trackpad beside
+        // the keys makes use of some of the extra room.
+        let upright = all.w.min(self.short);
+        let panel = s.on(Item::Trackpad) || s.clips;
+        let beside = panel && s.place() != Place::Below;
+        let extra = if beside { (all.w - upright).min(self.px(PAD_EXTRA_W)) } else { 0.0 };
+        let block_w = upright + extra;
+        let block = Rect { x: ((all.w - block_w) / 2.0).round(), w: block_w, ..all };
+        let mut area = self.build_bar(s, block);
+        if panel {
             // The buttons on the right get used with the thumb, so keep pad and keys well apart.
-            let w = (area.w * 0.26).round().clamp(self.px(230.0), self.px(460.0));
+            let w = (upright * 0.26).clamp(self.px(230.0), self.px(460.0)) * s.pad_size();
+            let w = w.round().clamp(self.px(if s.clips { LEAST_W } else { 170.0 }), (upright * 0.45).round()) + extra;
             let panel = match s.place() {
                 Place::Right => {
                     area.w -= w;
                     Rect::new(area.right(), area.y, w, area.h)
                 }
                 Place::Left => {
-                    area = Rect { x: w, w: area.w - w, ..area };
-                    Rect::new(0.0, area.y, w, area.h)
-                }
-                Place::Below => {
-                    let h = (area.h * 0.42).round().min(self.px(PAD_BELOW_H));
-                    area.h -= h;
-                    let w = (area.w * 0.62).round();
-                    let panel = Rect::new(area.x, area.bottom(), area.w, h);
-                    self.pad = Some(self.pad_with_buttons_beside(panel, w));
+                    let panel = Rect { w, ..area };
+                    area = Rect { x: panel.right(), w: area.w - w, ..area };
                     panel
                 }
+                Place::Below => {
+                    let h = (area.h * 0.52).round().min(self.px(PAD_BELOW_H * s.pad_size()));
+                    area.h -= h;
+                    Rect::new(area.x, area.bottom(), area.w, h)
+                }
             };
-            if self.pad.is_none() {
-                self.pad = Some(self.pad_with_buttons_below(panel));
-            }
+            self.fill_panel(s, panel, (s.place() == Place::Below).then_some(0.62));
         }
         let (rows, weights, zone) = self.page(s);
         self.place(&rows, &weights, area, zone);
     }
 
     fn build_split(&mut self, s: &Settings, all: Rect) {
-        let area = self.build_bar(all, BAR_LEFT, BAR_RIGHT, BAR_H);
-        let pad_open = s.on(Item::Trackpad);
-        let middle_share = match (pad_open, area.w > area.h * 3.5) {
-            (true, true) => 0.30,
-            (true, false) => 0.26,
-            (false, _) => 0.12,
-        };
-        let middle_w = (area.w * middle_share).round();
-        // The right half carries more keys, so it gets a little more room.
-        let left_w = ((area.w - middle_w) * if self.nav { 0.40 } else { 0.46 }).round();
-        let right_x = left_w + middle_w;
-
-        let (rows, weights, zone) = self.page(s);
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        for (i, row) in rows.iter().enumerate() {
-            let extra = rows.len() - SPLIT_AT.len(); // the function row, if shown
-            let cut = match zone {
-                Zone::Nav => 3,
-                _ if i < extra => 6,
-                _ => SPLIT_AT[i - extra],
-            };
-            let (a, b) = row.split_at(cut);
-            let (mut a, mut b) = (a.to_vec(), b.to_vec());
-            if zone == Zone::Keys && b[0].action == Action::Key(vk::SPACE) {
-                a.push(Key { units: 2.0, ..b[0] });
-                b[0].units = 3.0;
-            }
-            left.push(a);
-            right.push(b);
+        let mut area = self.build_bar(s, all);
+        area.h -= self.px(s.lift()).min(area.h * 0.4);
+        // The halves keep their size however wide the screen is; the thumbs do not grow with it.
+        let [l_units, r_units] = SPLIT_UNITS;
+        let room = (self.short - self.px(if s.clips { LEAST_W } else { SPLIT_MIDDLE_W })) / (l_units + r_units);
+        let unit = (SPLIT_KEY_W * s.thumb_reach() * self.scale).min(room);
+        let [left_w, right_w] = SPLIT_UNITS.map(|n| (n * unit).round());
+        let ([left, right], weights, zone) = self.split_page(s);
+        let left_area = Rect { w: left_w, ..area };
+        let right_area = Rect { x: area.right() - right_w, w: right_w, ..area };
+        for (rows, area, units, indent) in
+            [(&left, left_area, l_units, SPLIT_INDENT[0]), (&right, right_area, r_units, SPLIT_INDENT[1])]
+        {
+            // The pages that are not letters fill their half evenly.
+            let from = if zone == Zone::Keys { rows.len() - indent.len() } else { rows.len() };
+            self.place_with(rows, &weights, area, zone, |r| Some((indent[r.checked_sub(from)?], units)));
         }
-        self.place(&left, &weights, Rect { w: left_w, ..area }, zone);
-        self.place(&right, &weights, Rect { x: right_x, w: area.w - right_x, ..area }, zone);
         for k in self.keys.iter_mut().filter(|k| k.zone != Zone::Bar) {
             k.left_half = k.hit.x < left_w;
         }
-        let middle = Rect { x: left_w, w: middle_w, ..area };
-        if pad_open {
-            self.pad = Some(self.pad_with_buttons_below(middle));
+        if s.on(Item::Trackpad) || s.clips {
+            // Its buttons are at the bottom, next to where the thumbs are.
+            self.fill_panel(s, Rect { x: left_w, w: area.w - left_w - right_w, ..area }, None);
         }
     }
 
@@ -705,15 +947,49 @@ impl Layout {
         self.grip = Some(Rect { w: handle.w - corner, ..handle });
         self.resize = Some(Rect { x: handle.right() - corner, w: corner, ..handle });
 
-        let mut area = self.build_bar(Rect { h: all.h - handle_h, ..all }, MINI_LEFT, MINI_RIGHT, MINI_BAR_H);
-        if s.on(Item::Trackpad) {
-            let h = self.px(MINI_PAD_H);
+        let mut area = self.build_bar(s, Rect { h: all.h - handle_h, ..all });
+        if s.on(Item::Trackpad) || s.clips {
+            let h = self.px(MINI_PAD_H * s.pad_size());
             let panel = Rect { h, ..area };
-            self.pad = Some(self.pad_with_buttons_beside(panel, (area.w * 0.66).round()));
+            self.fill_panel(s, panel, Some(0.66));
             area = Rect { y: area.y + h, h: area.h - h, ..area };
         }
         let (rows, weights, zone) = self.page(s);
         self.place(&rows, &weights, area, zone);
+    }
+
+    /// The trackpad goes here, or the clipboard while that is open.
+    fn fill_panel(&mut self, s: &Settings, panel: Rect, beside: Option<f32>) {
+        if s.clips {
+            self.side = Some(panel);
+        } else {
+            self.pad = Some(self.make_pad(s, panel, beside));
+        }
+    }
+
+    /// `beside` is the share of the trackpad itself if its buttons are on both sides of it.
+    fn make_pad(&self, s: &Settings, panel: Rect, beside: Option<f32>) -> Pad {
+        let (g, w) = (self.gap, self.px(WHEEL_W));
+        let side = s.wheel_side();
+        let rest = match side {
+            None => panel,
+            Some(Side::Left) => Rect { x: panel.x + g + w, w: panel.w - g - w, ..panel },
+            Some(Side::Right) => Rect { w: panel.w - g - w, ..panel },
+        };
+        let wheel = side.map(|side| {
+            let left = side == Side::Left;
+            let x = if left { panel.x + g } else { panel.right() - g - w };
+            let face = Rect::new(x, panel.y + g, w, panel.h - 2.0 * g);
+            let half = (g / 2.0).round();
+            let hit = Rect { x: if left { panel.x } else { x - half }, w: w + g + half, ..panel };
+            let end = self.px(48.0).min((face.h * 0.3).round());
+            Wheel { face, hit, up: Rect { h: end, ..face }, down: Rect { y: face.bottom() - end, h: end, ..face } }
+        });
+        let pad = match beside {
+            Some(share) => self.pad_with_buttons_beside(rest, (rest.w * share).round()),
+            None => self.pad_with_buttons_below(rest),
+        };
+        Pad { panel, wheel, ..pad }
     }
 
     fn pad_with_buttons_below(&self, panel: Rect) -> Pad {
@@ -727,6 +1003,7 @@ impl Layout {
             surface: Rect { h: inner.h - button_h - g, ..inner },
             left: Rect::new(inner.x, y, half, button_h),
             right: Rect::new(inner.x + half + g, y, inner.w - half - g, button_h),
+            wheel: None,
         }
     }
 
@@ -740,10 +1017,17 @@ impl Layout {
             surface: Rect::new(inner.x + side + g, inner.y, inner.w - 2.0 * (side + g), inner.h),
             left: Rect { w: side, ..inner },
             right: Rect { x: inner.right() - side, w: side, ..inner },
+            wheel: None,
         }
     }
 
     fn place(&mut self, rows: &[Vec<Key>], weights: &[f32], area: Rect, zone: Zone) {
+        self.place_with(rows, weights, area, zone, |_| None);
+    }
+
+    /// `span` says how many keys into the area a row starts, and how many the area is wide.
+    /// Without it the row fills the area.
+    fn place_with(&mut self, rows: &[Vec<Key>], weights: &[f32], area: Rect, zone: Zone, span: impl Fn(usize) -> Option<(f32, f32)>) {
         let half = self.gap / 2.0;
         let inner = area.inset(half);
         let total: f32 = weights.iter().sum();
@@ -757,8 +1041,7 @@ impl Layout {
             let hit_bottom = if r == rows.len() - 1 { area.bottom() } else { y1 };
             self.rows.push(Rect::new(area.x, hit_top, area.w, hit_bottom - hit_top));
 
-            let units: f32 = row.iter().map(|k| k.units).sum();
-            let mut used = 0.0;
+            let (mut used, units) = span(r).unwrap_or_else(|| (0.0, row.iter().map(|k| k.units).sum()));
             for (i, k) in row.iter().enumerate() {
                 let x0 = (inner.x + inner.w * used / units).round();
                 used += k.units;
@@ -787,6 +1070,9 @@ impl Layout {
             return Some(Target::Key(i));
         }
         let p = self.pad.as_ref().filter(|p| p.panel.contains(x, y))?;
+        if let Some(w) = p.wheel.filter(|w| w.hit.contains(x, y)) {
+            return Some(Target::Wheel(w.part(y)));
+        }
         // Everything around the buttons belongs to one of the three.
         let reach = self.gap;
         let near = |r: Rect| Rect::new(r.x - reach, r.y - reach / 2.0, r.w + 2.0 * reach, r.h + 2.0 * reach).contains(x, y);
@@ -804,7 +1090,7 @@ impl Layout {
     fn miss_cost(&self, k: &PlacedKey, ch: char, x: f32, y: f32, aim: &Aim) -> f32 {
         let (cx, cy) = k.face.center();
         // Wide keys count as a letter-sized spot in their middle.
-        let w = k.hit.w.min(k.hit.h * 1.6);
+        let w = (k.face.w + self.gap).min(k.hit.h * 1.6);
         let (mx, my) = aim.miss(!k.left_half, ch);
         let (dx, dy) = ((x - cx) / w - mx, (y - cy) / k.hit.h - my);
         (dx * dx + dy * dy) / (2.0 * SPREAD * SPREAD)
@@ -845,7 +1131,7 @@ impl Layout {
     pub fn offset_from(&self, ch: char, x: f32, y: f32) -> Option<(bool, f32, f32)> {
         let k = self.keys.iter().find(|k| k.zone == Zone::Keys && k.key.char() == Some(ch))?;
         let (cx, cy) = k.face.center();
-        Some((!k.left_half, (x - cx) / k.hit.w, (y - cy) / k.hit.h))
+        Some((!k.left_half, (x - cx) / (k.face.w + self.gap), (y - cy) / k.hit.h))
     }
 }
 
@@ -867,7 +1153,7 @@ mod tests {
                             .with(Item::Place, place)
                             .with(Item::FunctionRow, row);
                         let (w, h) = window_size(&s, sw, sh, 1.25);
-                        out.push(Layout::new(&s, nav, w as f32, h as f32, 1.25));
+                        out.push(Layout::new(&s, nav, w as f32, h as f32, 1600.0, 1.25));
                     }
                 }
             }
@@ -880,7 +1166,7 @@ mod tests {
     }
 
     fn full() -> Layout {
-        Layout::new(&Settings::default(), false, 1600.0, 520.0, 1.25)
+        Layout::new(&Settings::default(), false, 1600.0, 520.0, 1600.0, 1.25)
     }
 
     #[test]
@@ -894,6 +1180,11 @@ mod tests {
         for row in NAV_ROWS {
             assert_eq!(row.len(), 8);
         }
+        for half in [SPLIT_LEFT, SPLIT_RIGHT] {
+            for (r, row) in half.iter().enumerate() {
+                assert!(row.iter().map(|k| k.units).sum::<f32>() <= 7.25, "row {r}");
+            }
+        }
     }
 
     #[test]
@@ -901,8 +1192,12 @@ mod tests {
         for l in all_layouts() {
             // Only the free part of the action bar and an empty split middle do nothing.
             let top = l.caption.h;
+            // Sideways, the full keyboard has empty space on both sides.
+            let used = l.keys.iter().map(|k| k.hit).chain(l.pad.map(|p| p.panel));
+            let (left, right) = used.fold((l.width, 0.0f32), |(a, b), r| (a.min(r.x), b.max(r.right())));
+            assert!(left == 0.0 && right == l.width || l.mode == Mode::Full && l.width == 2560.0);
             for y in (top as i32..l.height as i32).step_by(3) {
-                for x in (0..l.width as i32).step_by(3) {
+                for x in (left as i32..right as i32).step_by(3) {
                     let hit = l.hit(x as f32, y as f32);
                     assert!(hit.is_some() || (l.mode == Mode::Split && l.pad.is_none()), "{:?} nav={} at {x},{y}", l.mode, l.nav);
                 }
@@ -935,7 +1230,7 @@ mod tests {
         for l in all_layouts() {
             for k in &l.keys {
                 let (w, h) = (k.hit.w / 10.8, k.hit.h / 10.8);
-                assert!(w >= 5.9 && h >= 4.8, "{:?} nav={}: {} is {w:.1} x {h:.1} mm", l.mode, l.nav, k.key.label);
+                assert!(w >= 5.4 && h >= 4.8, "{:?} nav={}: {} is {w:.1} x {h:.1} mm", l.mode, l.nav, k.key.label);
             }
         }
     }
@@ -945,7 +1240,7 @@ mod tests {
         for size in [MINI_MIN, MINI_DEFAULT, MINI_MAX] {
             let s = Settings { mode: Mode::Mini, mini_size: Some(size), ..Settings::default() };
             let (w, h) = window_size(&s, 1600, 2560, 1.25);
-            let l = Layout::new(&s, false, w as f32, h as f32, 1.25);
+            let l = Layout::new(&s, false, w as f32, h as f32, 1600.0, 1.25);
             assert!(l.keys.iter().all(|k| k.hit.w / 10.8 >= 4.4 && k.face.h > 20.0), "{size:?}");
         }
     }
@@ -956,47 +1251,217 @@ mod tests {
             for m in MODES.into_iter().filter(|m| *m != l.mode) {
                 assert!(l.keys.iter().any(|k| k.key.action == Action::Control(Control::Mode(m))));
             }
-            for c in [Control::Settings, Control::Hide, Control::Trackpad, Control::Navigate] {
+            for c in [Control::Settings, Control::Hide, Control::Trackpad, Control::Navigate, Control::Clipboard] {
                 assert!(l.keys.iter().any(|k| k.key.action == Action::Control(c)));
             }
         }
     }
 
     #[test]
-    fn split_keeps_every_key_of_the_full_keyboard() {
-        let s = Settings { mode: Mode::Split, ..Settings::default() }.with(Item::FunctionRow, 1);
-        for (nav, rows) in [(false, &FULL_ROWS), (true, &NAV_ROWS)] {
-            let l = Layout::new(&s, nav, 2560.0, 600.0, 1.25);
-            for k in rows.iter().flat_map(|r| r.iter()) {
-                assert!(l.keys.iter().any(|p| p.key.action == k.action), "missing {}", k.label);
+    fn the_clipboard_takes_the_place_of_the_trackpad() {
+        for mode in MODES {
+            for (sw, sh) in [(1600, 2560), (2560, 1600)] {
+                for place in 0..Item::Place.spec().options().len() as i32 {
+                    let make = |pad: i32, clips: bool| {
+                        let s = Settings { mode, clips, ..Settings::default() }.with(Item::Trackpad, pad).with(Item::Place, place);
+                        let (w, h) = window_size(&s, sw, sh, 1.25);
+                        Layout::new(&s, false, w as f32, h as f32, 1600.0, 1.25)
+                    };
+                    let (before, open) = (make(1, false), make(1, true));
+                    let side = open.side.unwrap();
+                    let panel = before.pad.unwrap().panel;
+                    assert_eq!((side.x, side.y, side.w, side.h), (panel.x, panel.y, panel.w, panel.h), "{mode:?}");
+                    assert!(open.pad.is_none() && before.side.is_none());
+                    assert!(side.w >= LEAST_W * 1.25 && side.h >= 170.0 * 1.25, "{mode:?} {place} {side:?}");
+                    // The keys stay where they are.
+                    for (a, b) in before.keys.iter().zip(&open.keys) {
+                        assert_eq!((a.hit.x, a.hit.y, a.hit.w), (b.hit.x, b.hit.y, b.hit.w), "{mode:?} {}", a.key.label);
+                    }
+                    // Without a trackpad the keys make room for it, but only while it is open.
+                    let squeezed = make(0, true);
+                    assert_eq!(squeezed.side.unwrap().w, side.w);
+                    assert!(squeezed.keys.iter().all(|k| k.hit.right() <= squeezed.width && k.hit.w / 10.8 >= 3.9));
+                }
             }
+        }
+    }
+
+    #[test]
+    fn one_thumb_can_scroll() {
+        for mode in MODES {
+            for side in [1, 2] {
+                for (sw, sh) in [(1600, 2560), (2560, 1600)] {
+                    for place in 0..Item::Place.spec().options().len() as i32 {
+                        let s = Settings { mode, ..Settings::default() }.with(Item::Wheel, side).with(Item::Place, place);
+                        let (w, h) = window_size(&s, sw, sh, 1.25);
+                        let l = Layout::new(&s, false, w as f32, h as f32, 1600.0, 1.25);
+                        let p = l.pad.unwrap();
+                        let wheel = p.wheel.unwrap();
+                        assert!(wheel.hit.w / 10.8 >= 4.0 && wheel.up.h / 10.8 >= 3.8, "{mode:?} {wheel:?}");
+                        for (part, r) in [(WheelPart::Up, wheel.up), (WheelPart::Down, wheel.down), (WheelPart::Track, wheel.face)] {
+                            let (x, y) = r.center();
+                            assert_eq!(l.hit(x, y), Some(Target::Wheel(part)), "{mode:?} {side} {place}");
+                        }
+                        for (r, t) in [(p.surface, Target::Pad), (p.left, Target::PadLeft), (p.right, Target::PadRight)] {
+                            assert_eq!(l.hit(r.center().0, r.center().1), Some(t));
+                            assert!(r.x >= wheel.face.right() || r.right() <= wheel.face.x, "they do not overlap");
+                        }
+                        // In the full keyboard with everything as it comes, the edge of the screen is part of it.
+                        if mode == Mode::Full && place == 0 && side == 2 && sw < sh {
+                            assert_eq!(l.hit(w as f32 - 1.0, wheel.face.center().1), Some(Target::Wheel(WheelPart::Track)));
+                        }
+                    }
+                }
+            }
+            assert!(Settings { mode, ..Settings::default() }.wheel_side().is_some(), "on to begin with");
+        }
+    }
+
+    #[test]
+    fn any_bar_works_in_every_mode() {
+        let mut long = Bar::default();
+        for t in long.others() {
+            long.put(t, false, 99);
+        }
+        let short = Bar { left: vec![], right: Bar::read("settings,hide") };
+        for (bar, media) in [&long, &short, &Bar::default()].into_iter().flat_map(|b| [(b, Playing::Nothing), (b, Playing::Yes), (b, Playing::Paused)]) {
+            for mode in MODES {
+                for (sw, sh) in [(1600, 2560), (2560, 1600)] {
+                    let s = Settings { mode, bar: bar.clone(), media, ..Settings::default() };
+                    let (w, h) = window_size(&s, sw, sh, 1.25);
+                    let l = Layout::new(&s, false, w as f32, h as f32, 1600.0, 1.25);
+                    let bar: Vec<_> = l.keys.iter().filter(|k| k.zone == Zone::Bar).collect();
+                    let has = |a: Action| bar.iter().filter(|k| k.key.action == a).count();
+                    for k in &bar {
+                        assert!(k.hit.w / 10.8 >= 5.4, "{mode:?} {media:?}: {} is {}", k.key.name, k.hit.w);
+                        assert_eq!(has(k.key.action), 1, "{mode:?} {media:?}: {} is there twice", k.key.name);
+                    }
+                    for c in [Control::Settings, Control::Hide, Control::Mode(Mode::Full)] {
+                        assert!(has(Action::Control(c)) == 1 || mode == Mode::Full, "{mode:?} {c:?}");
+                    }
+                    let plays = has(Action::Key(vk::MEDIA_PLAY)) == 1 && has(Action::Key(vk::MEDIA_NEXT)) == 1;
+                    assert!(plays || media == Playing::Nothing, "{mode:?} {media:?}");
+                    assert!(l.strip.w > 300.0, "{mode:?} {media:?}: {:?}", l.strip);
+                    assert!(l.caption.w >= 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_letters_are_within_reach_of_the_thumbs() {
+        for width in [1600.0, 2560.0] {
+            let s = Settings { mode: Mode::Split, ..Settings::default() };
+            let l = Layout::new(&s, false, width, 510.0, 1600.0, 1.25);
+            let letters = l.keys.iter().filter(|k| k.zone == Zone::Keys && k.key.char().is_some_and(|c| c.is_ascii_lowercase()));
+            for k in letters {
+                let from_edge = k.face.center().0.min(width - k.face.center().0) / 10.8;
+                assert!(from_edge < 51.0, "{} is {from_edge:.0} mm from the edge", k.key.label);
+                assert!(k.hit.w / 10.8 > 7.1, "{} is {:.1} mm wide", k.key.label, k.hit.w / 10.8);
+            }
+        }
+    }
+
+    /// Whoever can type on the full keyboard finds every letter where they expect it.
+    #[test]
+    fn split_rows_are_offset_like_the_full_keyboard() {
+        let build = |mode| {
+            let s = Settings { mode, ..Settings::default() }.with(Item::Trackpad, 0);
+            Layout::new(&s, false, 1600.0, 510.0, 1600.0, 1.25)
+        };
+        let (full, split) = (build(Mode::Full), build(Mode::Split));
+        // Where the left edge of a key is, in keys, seen from another one.
+        let offset = |l: &Layout, a: char, b: char| {
+            let find = |c| l.keys.iter().find(|k| k.zone == Zone::Keys && k.key.char() == Some(c)).unwrap().face;
+            (find(a).x - find(b).x) / (find(b).w + l.gap)
+        };
+        for (hand, home) in [("12345qwertasdfgzxcvb", 'f'), ("67890-=yuiop[hjkl;'nm,./", 'j')] {
+            for c in hand.chars() {
+                let (a, b) = (offset(&full, c, home), offset(&split, c, home));
+                assert!((a - b).abs() < 0.06, "{c} is {b:.2} keys from {home}, not {a:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_are_the_same_size_sideways() {
+        for mode in MODES {
+            for pad in [0, 1] {
+                for place in 0..3 {
+                    let s = Settings { mode, ..Settings::default() }.with(Item::Trackpad, pad).with(Item::Place, place);
+                    let build = |sw, sh| {
+                        let (w, h) = window_size(&s, sw, sh, 1.25);
+                        Layout::new(&s, false, w as f32, h as f32, 1600.0, 1.25)
+                    };
+                    let (upright, sideways) = (build(1600, 2560), build(2560, 1600));
+                    let keys = |l: &Layout| l.keys.iter().filter(|k| k.zone == Zone::Keys).copied().collect::<Vec<_>>();
+                    let (a, b) = (keys(&upright), keys(&sideways));
+                    assert_eq!(a.len(), b.len());
+                    for (i, (k, l)) in a.iter().zip(&b).enumerate() {
+                        assert_eq!((k.face.w, k.face.h, k.face.y), (l.face.w, l.face.h, l.face.y), "{mode:?} {}", k.key.label);
+                        // And as far from its neighbour, within each half.
+                        if i > 0 && a[i - 1].face.y == k.face.y && a[i - 1].left_half == k.left_half {
+                            assert_eq!(k.face.x - a[i - 1].face.x, l.face.x - b[i - 1].face.x, "{mode:?} {}", k.key.label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sliders_never_break_the_layout() {
+        for mode in MODES {
+            for (sw, sh) in [(1600, 2560), (2560, 1600)] {
+                for item in [Item::Height, Item::Spacing, Item::ThumbReach, Item::Lift, Item::PadSize] {
+                    for extreme in [-999, 999] {
+                        for place in 0..3 {
+                            let s = Settings { mode, ..Settings::default() }.with(item, extreme).with(Item::Place, place);
+                            let (w, h) = window_size(&s, sw, sh, 1.25);
+                            let l = Layout::new(&s, false, w as f32, h as f32, 1600.0, 1.25);
+                            for k in &l.keys {
+                                assert!(k.face.w > 28.0 && k.face.h > 28.0, "{mode:?} {item:?} {extreme}: {} is {:?}", k.key.label, k.face);
+                                assert!(k.hit.right() <= l.width && k.hit.bottom() <= l.height);
+                            }
+                            let p = l.pad.unwrap();
+                            assert!(p.surface.w > 150.0 && p.surface.h > 90.0, "{mode:?} {item:?} {extreme}: {:?}", p.surface);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_can_navigate_like_the_full_keyboard() {
+        let s = Settings { mode: Mode::Split, ..Settings::default() }.with(Item::FunctionRow, 1);
+        let l = Layout::new(&s, true, 2560.0, 600.0, 1600.0, 1.25);
+        for k in NAV_ROWS.iter().flat_map(|r| r.iter()) {
+            assert!(l.keys.iter().any(|p| p.key.action == k.action), "missing {}", k.label);
         }
     }
 
     #[test]
     fn arrows_form_a_cross() {
-        for mode in [Mode::Full, Mode::Split] {
-            for nav in [false, true] {
-                let s = Settings { mode, ..Settings::default() };
-                let l = Layout::new(&s, nav, 2560.0, 600.0, 1.25);
-                let find = |code| l.keys.iter().find(|k| k.key.action == Action::Key(code)).unwrap().face;
-                assert_eq!(find(vk::UP).x, find(vk::DOWN).x, "{mode:?}");
-                assert!(find(vk::LEFT).x < find(vk::UP).x && find(vk::UP).x < find(vk::RIGHT).x);
-            }
+        for (mode, nav) in [(Mode::Full, false), (Mode::Full, true), (Mode::Split, true)] {
+            let s = Settings { mode, ..Settings::default() };
+            let l = Layout::new(&s, nav, 2560.0, 600.0, 1600.0, 1.25);
+            let find = |code| l.keys.iter().find(|k| k.key.action == Action::Key(code)).unwrap().face;
+            assert_eq!(find(vk::UP).x, find(vk::DOWN).x, "{mode:?}");
+            assert!(find(vk::LEFT).x < find(vk::UP).x && find(vk::UP).x < find(vk::RIGHT).x);
         }
     }
 
     #[test]
     fn copy_never_sends_ctrl_c() {
-        for bar in [BAR_LEFT, MINI_LEFT] {
-            let copy = bar.iter().find(|k| k.name == "Copy").unwrap();
+        for copy in TOOLS.iter().map(|t| &t.1).chain(MINI_LEFT).filter(|k| k.name == "Copy") {
             assert_eq!(copy.action, Action::Chord(&[vk::CONTROL, vk::INSERT]));
         }
     }
 
     #[test]
     fn every_icon_has_a_name() {
-        for k in BAR_LEFT.iter().chain(BAR_RIGHT).chain(NAV_ROWS.iter().flat_map(|r| r.iter())) {
+        for k in TOOLS.iter().map(|t| &t.1).chain(NAV_ROWS.iter().flat_map(|r| r.iter())) {
             assert!(!k.name.is_empty(), "{:?}", k.label);
         }
     }
@@ -1013,13 +1478,15 @@ mod tests {
         let mut mini = sendable(&MINI_ROWS);
         mini.extend(sendable(&[MINI_LEFT]));
         let full = sendable(&FULL_ROWS);
-        for have in [&full, &mini] {
+        let mut split = sendable(&SPLIT_LEFT);
+        split.extend(sendable(&SPLIT_RIGHT));
+        for have in [&full, &mini, &split] {
             for v in letters.clone().chain(digits.clone()).chain(basics).chain(symbols) {
                 assert!(have.contains(&Action::Key(v)), "missing vk {v:#x}");
             }
         }
-        for v in (vk::F1..=vk::F1 + 11).chain([vk::INSERT, vk::SNAPSHOT, vk::PAUSE, vk::APPS]) {
-            assert!(full.contains(&Action::Key(v)), "missing vk {v:#x}");
+        for v in (vk::F1..=vk::F1 + 11).chain([vk::INSERT, vk::SNAPSHOT, vk::PAUSE, vk::APPS, vk::CAPITAL]) {
+            assert!(full.contains(&Action::Key(v)) && split.contains(&Action::Key(v)), "missing vk {v:#x}");
         }
     }
 

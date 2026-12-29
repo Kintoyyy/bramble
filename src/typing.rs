@@ -155,7 +155,7 @@ impl Typing {
             // Usually the answer came in while the word was being typed.
             let (known, words) = spelling
                 .unwrap_or_else(|| (self.helper.knows(text(word), WORD_PATIENCE).unwrap_or(true), Vec::new()));
-            self.words.fix(word, known, &words)
+            self.words.fix(word, known, &words, s.caution())
         } else {
             None
         };
@@ -252,7 +252,7 @@ impl Typing {
         let none = Vec::new();
         let (known, extra) = self.spelling.as_ref().map_or((true, &none), |(k, w)| (*k, w));
         let typed = text(word);
-        let fix = if s.on(Item::Correct) { self.words.fix(word, known, extra) } else { None };
+        let fix = if s.on(Item::Correct) { self.words.fix(word, known, extra, s.caution()) } else { None };
         let guesses = self.words.guesses(word, extra).into_iter().map(|g| like_typed(&g.text, word));
         let mut others = guesses.filter(|g| *g != typed && Some(g) != fix.as_ref());
         self.strip = match &fix {

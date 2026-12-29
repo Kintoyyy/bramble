@@ -4,7 +4,7 @@ use bramble::mods::Mods;
 use bramble::motion::{Fx, Motion};
 use bramble::render::{Live, Look, Painter};
 use bramble::settings::{Item, Settings};
-use bramble::theme::{Theme, ThemeId};
+use bramble::theme::{ACCENTS, Theme, ThemeId};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -17,7 +17,7 @@ fn main() -> Result<()> {
         let s = Settings::default();
         let (w, h) = window_size(&s, 1600, 2560, 1.25);
         let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!(""), WS_POPUP, 0, 0, w, h, None, None, None, None)?;
-        let mut p = Painter::new(Theme::new(ThemeId::Modern, 0))?;
+        let mut p = Painter::new(Theme::new(ThemeId::Modern, ACCENTS[0]))?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX: 96.0,
@@ -30,10 +30,10 @@ fn main() -> Result<()> {
             presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
         let rt = p.factory().CreateHwndRenderTarget(&props, &win)?;
-        let l = Layout::new(&s, false, w as f32, h as f32, 1.25);
+        let l = Layout::new(&s, false, w as f32, h as f32, 1600.0, 1.25);
         let mods = Mods::default();
         for (i, theme) in ThemeId::ALL.into_iter().enumerate() {
-            p.use_settings(&s.with(Item::Theme, i));
+            p.use_settings(&s.clone().with(Item::Theme, i as i32), &[]);
             let mut full = Vec::new();
             let mut base = None;
             for i in 0..5 {
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
                     fx.advance(from + i as f64 * 8.0);
                     let t = Instant::now();
                     rt.BeginDraw();
-                    let live = Live { fx, mods: &mods, caps: false, select: false, contacts: &[], pad_left: false, pad_right: false, strip: None, caption: None };
+                    let live = Live { fx, mods: &mods, caps: false, select: false, clips: false, contacts: &[], pad_left: false, pad_right: false, strip: None, popup: None, wheel: None, caption: None };
                     p.paint_frame(&rt, &l, Look::default(), &base, None, &live)?;
                     rt.EndDraw(None, None)?;
                     each.push(t.elapsed().as_secs_f32() * 1000.0);

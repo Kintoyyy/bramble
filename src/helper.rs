@@ -33,7 +33,8 @@ pub enum Kind {
 
 pub enum News {
     /// `tapped`: this answers `look`, and the box is where the finger was.
-    Field { kind: Kind, tapped: bool, answers_tap: bool },
+    /// `left`: something that is not for typing has focus, and not just for a moment like a menu.
+    Field { kind: Kind, tapped: bool, answers_tap: bool, left: bool },
     Spelling { id: u32, known: bool, words: Vec<String> },
 }
 
@@ -146,9 +147,12 @@ fn watch_boxes(own: Sender<Job>, inbox: &Receiver<Job>, outbox: &Outbox) -> Resu
         wanted.AddPattern(UIA_TextPatternId)?;
         let focused = || uia.GetFocusedElementBuildCache(&wanted);
         let look = |answers_tap| {
-            let found = focused().and_then(|e| Ok((classify(&e)?, under_pointer(&e))));
-            let (kind, tapped) = found.unwrap_or_default();
-            outbox.tell(News::Field { kind, tapped, answers_tap });
+            let found = focused().and_then(|e| {
+                let kind = classify(&e)?;
+                Ok((kind, under_pointer(&e), kind == Kind::Nothing && !is_menu(&e)))
+            });
+            let (kind, tapped, left) = found.unwrap_or_default();
+            outbox.tell(News::Field { kind, tapped, answers_tap, left });
         };
         look(false);
         while let Ok(mut job) = inbox.recv() {
@@ -221,6 +225,14 @@ fn classify(e: &IUIAutomationElement) -> Result<Kind> {
         };
         Ok(if editable { Kind::Text } else { Kind::Nothing })
     }
+}
+
+/// Menus take focus for a moment, "Paste" for example, and give it back.
+fn is_menu(e: &IUIAutomationElement) -> bool {
+    matches!(
+        unsafe { e.CachedControlType() },
+        Ok(UIA_MenuControlTypeId | UIA_MenuItemControlTypeId | UIA_MenuBarControlTypeId | UIA_ToolTipControlTypeId)
+    )
 }
 
 fn under_pointer(e: &IUIAutomationElement) -> bool {

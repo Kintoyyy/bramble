@@ -10,15 +10,13 @@ It takes the place of the built-in one, fixes your typos, and stays out of the w
 ![Rust](https://img.shields.io/badge/Rust-2024_edition-E97B2E?style=flat-square&logo=rust&logoColor=white)
 ![One file](https://img.shields.io/badge/one_.exe-under_1_MB-35A85F?style=flat-square)
 ![Offline](https://img.shields.io/badge/works-offline-8B6CF2?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-5F6368?style=flat-square)](LICENSE)
 
 <br>
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/light-typing.png">
-  <img src="docs/images/modern-typing.png" alt="Bramble while typing: word suggestions on top, the last key lit up, and a finger moving on the trackpad" width="900">
-</picture>
+<img src="docs/images/demo.gif" alt="A tour of Bramble: word suggestions, holding a key for accents, the trackpad and its scroll strip, the clipboard, split and mini mode, media buttons and themes" width="900">
 
-**[Download](https://github.com/Kintoyyy/bramble/releases/latest/download/Bramble.exe)** · [Install](#install) · [Themes](#themes) · [Modes](#three-modes) · [Typing](#typing) · [Settings](#settings) · [Build](#build)
+**[Download](https://github.com/Kintoyyy/bramble/releases/latest/download/Bramble.exe)** · [Install](#install) · [Themes](#themes) · [Modes](#three-modes) · [Typing](#typing) · [Trackpad](#trackpad) · [Clipboard](#clipboard) · [Action bar](#action-bar) · [Settings](#settings) · [Build](#build)
 
 </div>
 
@@ -31,39 +29,59 @@ Bramble is a full keyboard with a trackpad beside it, and the desktop makes room
 built on and for the Xiaomi Pad 5 (Nabu) running Windows 11 on ARM.
 
 - **Full keyboard:** Esc, Tab, Ctrl, Alt, Win and arrows, plus F1 to F12 if you want them.
-- **A real trackpad:** tap, right-click, scroll, drag. Fold it away when you don't need it.
+- **A real trackpad:** tap, right-click, drag, flick to scroll, swipe to go back. Fold it away
+  when you don't need it, or let it hide by itself in text boxes.
+- **Made for holding the tablet:** scroll with one thumb, type with both on the split keyboard.
+- **Hold a key** for its symbol or accents, like on a phone.
+- **A clipboard that remembers:** long texts and pictures, one tap to paste, pin what you use often.
 - **Select, Copy and Paste** always one tap away, and safe in a terminal.
+- **Your own action bar,** with pause, next and volume while something plays.
 - **Navigation page** for apps and websites: back, tabs, find, zoom, snap, switch app.
 - **Learns how you type:** fixes typos and gets used to where your taps land.
 - **Light on the tablet:** drawn by the GPU, and no processor time while idle.
 
 ## Themes
 
-Five themes and six accent colors.
+Fifteen themes and six accent colors, or make your own.
 
-| Glass | Clear |
-| :---: | :---: |
-| ![Glass theme](docs/images/glass-full.png) | ![Clear theme](docs/images/clear-full.png) |
-| **Light** | **BlackBerry** |
-| ![Light theme](docs/images/light-full.png) | ![BlackBerry theme](docs/images/blackberry-full.png) |
+![All fifteen themes: Modern, Light, Glass, Clear, BlackBerry, Onyx, Midnight, Ocean, Forest, Terminal, Sunset, Aurora, Ice, Sakura and Sand](docs/images/themes.png)
 
-The fifth, Modern, is the default and is used in most of the pictures below.
+Glass and Clear let your wallpaper or the desktop shine through.
+
+Tap the pencil on any theme to change its colors, transparency, key edges and shadow. A built-in
+theme stays as it is; you edit a copy. Your themes are small text files in
+`%APPDATA%\Bramble\themes`, so you can also edit them by hand or share them.
+
+![Theme editor](docs/images/modern-editor.png)
 
 ## Three modes
 
 **Full** docks across the bottom, and the desktop shrinks so nothing is hidden behind it.
 
-![Full mode in landscape, with the F1 to F12 row](docs/images/glass-landscape.png)
+![Full mode in landscape](docs/images/glass-landscape.png)
 
-**Split** moves the keys to both edges for your thumbs.
+**Split** moves the keys to both edges for your thumbs. The rows keep the offsets of a normal
+keyboard, so your fingers find everything where they expect it.
 
 ![Split mode](docs/images/modern-split.png)
+
+Turn the tablet and the keys keep their size and distance; only the trackpad gets wider.
+
+![Split mode in landscape](docs/images/modern-split-landscape.png)
 
 **Mini** floats. Drag it by the bar at the bottom, resize it by the corner.
 
 <img src="docs/images/modern-mini.png" alt="Mini mode" width="480">
 
-Hide leaves a small floating button. Tap it to bring the keyboard back, or just tap a text box.
+### Showing and hiding it
+
+- Tap a text box and it opens. Tap something else and it closes again.
+- Tap Bramble's icon in the taskbar to open or hide it at any time. Opened this way, it stays until
+  you hide it.
+- While hidden, a small floating button can wait on the screen. Drag it where you like, or hold it
+  and choose "Hide floating button".
+
+Opening, closing and the floating button each have a switch under Settings > General.
 
 ## Navigate apps and websites
 
@@ -72,6 +90,16 @@ The four-arrow button swaps the letters for this page.
 ![Navigation page](docs/images/modern-navigate.png)
 
 ## Typing
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/light-typing.png">
+  <img src="docs/images/modern-typing.png" alt="Word suggestions above the keys while typing">
+</picture>
+
+Hold a key and its other characters come up: the symbol printed on it first, then accents. Slide to
+the one you want and let go, or slide down to keep the letter. Keys without other characters repeat.
+
+![Holding e shows é, è, ê and ë](docs/images/modern-hold.png)
 
 | Do this | To get this |
 | --- | --- |
@@ -84,13 +112,6 @@ The four-arrow button swaps the letters for this page.
 | Tap **Stop** (red square) | Ctrl+C. With Fn: Ctrl+D |
 | Press Fn + Del | Ctrl+Alt+End, which Remote Desktop turns into Ctrl+Alt+Del |
 
-| On the trackpad | |
-| --- | --- |
-| One finger | Move the pointer. Slow movements are finer. |
-| Tap / two-finger tap | Click / right-click |
-| Two fingers | Scroll. Hold Ctrl to zoom. |
-| Tap, then drag | Drag |
-
 ### Private by design
 
 - In **terminals, remote sessions, code editors and password boxes** nothing is corrected,
@@ -101,13 +122,58 @@ The four-arrow button swaps the letters for this page.
 
 Corrections and suggestions are for English.
 
+## Trackpad
+
+| On the trackpad | |
+| --- | --- |
+| One finger | Move the pointer. Slow movements are finer. |
+| Tap / two-finger tap | Click / right-click |
+| Two fingers up or down | Scroll. Flick to keep rolling, touch to stop. Hold Ctrl to zoom. |
+| Two fingers left / right | Back / forward in browsers. Settings can swap the two, or scroll sideways instead. |
+| Tap, then drag | Drag |
+
+The pointer hides three seconds after you let go. That time can be changed too.
+
+**The slim strip beside it** scrolls with one thumb, so you can hold the tablet with both hands. It
+works like a scroll bar: slide down to go down, flick to keep rolling, tap an arrow for one step or
+hold it to keep going. Put it on the left, on the right, or turn it off under Settings > Trackpad.
+
+## Clipboard
+
+The clipboard button shows what you copied, including pictures and very long texts. It opens in the
+trackpad's place, so you can keep typing, and the trackpad comes back once you have pasted.
+
+![Clipboard](docs/images/modern-clipboard.png)
+
+- Tap a clip to paste it. Open it to read all of it first.
+- **Pin** keeps a clip across restarts.
+- **Type it out** sends a text key by key, for consoles in a browser and remote screens where
+  pasting does not work. Touch the keyboard to stop it.
+
+Clips are kept in memory and are gone when Bramble exits; only pinned ones are saved, in
+`%APPDATA%\Bramble\clips`. What password managers mark as private is never read.
+
+## Action bar
+
+Settings > Keyboard > "Customize action bar" lets you choose from 38 buttons. Tap one to add or
+remove it, drag it to move it.
+
+![Arranging the action bar](docs/images/modern-bar.png)
+
+While music or a video plays, pause, next and volume buttons join the bar. They go away again when
+it ends, and one switch turns them off for good.
+
+![Media buttons in the action bar](docs/images/modern-media-landscape.png)
+
 ## Settings
 
-| Appearance | Keyboard |
+Everything can be fine-tuned, from key spacing and letter size to thumb reach and how far a flick rolls.
+
+| Themes | Keyboard |
 | :---: | :---: |
-| ![Appearance settings](docs/images/modern-settings-appearance.png) | ![Keyboard settings](docs/images/modern-settings-keyboard.png) |
-| **Trackpad** | **General** |
-| ![Trackpad settings](docs/images/modern-settings-trackpad.png) | ![General settings](docs/images/modern-settings-general.png) |
+| ![Themes](docs/images/modern-settings-themes.png) | ![Keyboard settings](docs/images/modern-settings-keyboard.png) |
+| **Trackpad** | **Look** |
+| ![Trackpad settings](docs/images/modern-settings-trackpad.png) | ![Look settings](docs/images/modern-settings-look.png) |
 
 ## Install
 
@@ -115,7 +181,7 @@ Corrections and suggestions are for English.
 (Windows 11 on ARM64) and run it once, from anywhere. It
 
 1. copies itself to `%LOCALAPPDATA%\Programs\Bramble` and adds itself to the Start menu,
-2. starts with Windows, as a small floating button until you need it,
+2. starts right when you sign in and waits, hidden, until you need it,
 3. stops the Windows keyboard from popping up, and opens itself when you tap a text box.
 
 Points 2 and 3 can be turned off under Settings > General. Running a newer `Bramble.exe` updates it.
@@ -141,7 +207,8 @@ To remove Bramble, turn off "Start with Windows", exit from the tray menu, and d
 
 - To type into programs that run as administrator, use "Restart as administrator" in the tray menu.
   Windows ignores simulated typing there otherwise.
-- The sign-in screen and UAC prompts always use the Windows keyboard.
+- The sign-in screen and UAC prompts always use the Windows keyboard. Windows does not let
+  programs replace it there.
 - Only tested on the Xiaomi Pad 5 so far.
 
 ## Build
@@ -168,8 +235,9 @@ cargo test
 | Command | What it does |
 | --- | --- |
 | `cargo run --example snapshot -- <folder>` | Draws every theme and settings page to PNG files, including the pictures above |
+| `cargo run --example demo -- <file.gif>` | Makes the animation at the top of this page |
 | `cargo run --example paint_time` | Measures how long drawing takes |
-| `cargo run --example e2e -- <bramble.exe> <folder>` | Drives the real keyboard with simulated touches for about a minute. Exit Bramble first, and leave the tablet alone while it runs. |
+| `cargo run --example e2e -- <bramble.exe> <folder>` | Drives the real keyboard with simulated touches for a few minutes. Exit Bramble first, and leave the tablet alone while it runs. |
 
 </details>
 
@@ -182,19 +250,33 @@ cargo test
 | `src/layout.rs` | Keys, modes and geometry. Change keys here. |
 | `src/settings.rs`, `panel.rs` | Every setting with its default, and the settings screen |
 | `src/theme.rs`, `wallpaper.rs` | Colors, and the blurred wallpaper behind Glass |
-| `src/render.rs`, `motion.rs` | Drawing (Direct2D) and animations |
+| `src/render.rs`, `render/`, `motion.rs` | Drawing (Direct2D), Material Design controls and animations |
+| `src/app/page.rs`, `editor.rs`, `scroll.rs` | Pages that replace the keys, the theme editor, scrolling them |
+| `src/bar.rs`, `media.rs` | The action bar and arranging it, and knowing what is playing |
+| `src/clips.rs`, `clipboard.rs` | The clipboard, and following the one of Windows |
+| `src/hold.rs` | Other characters of a key that is held |
 | `src/words.rs`, `words.txt`, `aim.rs` | Finding the word that was meant, and learning how taps miss |
-| `src/mods.rs`, `slide.rs`, `trackpad.rs` | Sticky modifiers, space-bar sliding, gestures |
+| `src/mods.rs`, `slide.rs`, `trackpad.rs`, `pointer.rs` | Sticky modifiers, space-bar sliding, gestures, keeping the pointer off the keyboard |
 | `src/app.rs`, `typing.rs` | What each finger does and sends, and the word being typed |
 | `src/helper.rs` | Asks Windows about the text box and about spelling |
-| `src/setup.rs` | Installing, starting with Windows, replacing the Windows keyboard |
+| `src/setup.rs`, `autostart.rs` | Installing, starting at sign-in, replacing the Windows keyboard |
 | `src/dock.rs` | Reserving screen space, moving windows out of the way |
 | `src/main.rs`, `tray.rs`, `input.rs` | Windows and timers, tray menu, sending keys |
+| `src/about.rs` | Version, license and credits for the About page |
 
 </details>
+
+## License and credits
+
+Bramble is free and open source under the [MIT License](LICENSE).
+
+It is built with [windows-rs](https://github.com/microsoft/windows-rs) and the Rust standard library,
+and compiled with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw). Buttons, sliders and switches
+follow Google's [Material Design 3](https://m3.material.io). All licenses are in
+[THIRD-PARTY.txt](THIRD-PARTY.txt), and in the app under Settings > About.
 
 ---
 
 <div align="center">
-<sub>The BlackBerry theme is a tribute to those keyboards. Bramble is not affiliated with BlackBerry, Xiaomi or Microsoft.</sub>
+<sub>The BlackBerry theme is a tribute to those keyboards. Bramble is not affiliated with BlackBerry, Google, Microsoft or Xiaomi.</sub>
 </div>

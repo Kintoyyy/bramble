@@ -4,20 +4,24 @@
 //! The window never takes focus, so whatever you are typing into keeps it.
 
 mod app;
+mod autostart;
+mod clipboard;
 mod dock;
 mod helper;
 mod input;
+mod media;
 mod setup;
 mod tray;
 mod typing;
 
-use app::{App, Command, REPEAT_MS};
+use app::{App, Command};
 use bramble::layout::{MINI_MAX, MINI_MIN, Mode, window_size};
 use bramble::panel;
 use bramble::render::Painter;
-use bramble::settings::{Item, Settings};
+use bramble::settings::{Item, Settings, Tab};
 use bramble::theme::Style;
 use bramble::wallpaper;
+use clipboard::Clipboard;
 use helper::{Helper, Kind, News, WM_NEWS};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
@@ -41,6 +45,8 @@ const PILL_CLASS: PCWSTR = w!("BramblePill");
 /// Starting Bramble while it runs sends this, so a taskbar shortcut works as a toggle.
 const WM_TOGGLE: u32 = WM_APP + 1;
 const WM_RELAYOUT: u32 = WM_APP + 4;
+const WM_CLIPS: u32 = WM_APP + 6;
+const WM_MEDIA: u32 = WM_APP + 7;
 const TIMER_REPEAT: usize = 1;
 const TIMER_TAP: usize = 2;
 const TIMER_PUT_BACK: usize = 3;
@@ -48,9 +54,25 @@ const TIMER_LEAVE: usize = 4;
 const TIMER_CAPTION: usize = 5;
 /// While hidden: watches for taps on text boxes.
 const TIMER_WATCH: usize = 6;
+/// Hides the pointer some time after the trackpad was used.
+const TIMER_POINTER: usize = 7;
+/// Moves the trackpad out of the way of a text box, or back.
+const TIMER_PAD: usize = 8;
+/// Types out text from the clipboard.
+const TIMER_TYPE: usize = 9;
+/// Closes the keyboard some time after its text box was left.
+const TIMER_LEFT: usize = 10;
+/// On the floating button.
+const TIMER_HOLD: usize = 1;
 const LEAVE_MS: u32 = 130;
 const CAPTION_MS: u32 = 1100;
 const WATCH_MS: u32 = 200;
+/// Focus often jumps around for a moment before it settles.
+const PAD_MS: u32 = 220;
+const LEFT_MS: u32 = 350;
+const HOLD_MS: u32 = 500;
+/// Slow enough for consoles at the other end of a slow line.
+const TYPE_MS: u32 = 12;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -59,6 +81,13 @@ thread_local! {
     /// When the keyboard was hidden, and the last input `TIMER_WATCH` has dealt with.
     static HIDDEN_AT: Cell<u32> = const { Cell::new(0) };
     static SEEN_INPUT: Cell<u32> = const { Cell::new(0) };
+    /// When the keyboard was opened, and the last input that was a touch of ours or came from one.
+    static SHOWN_AT: Cell<u32> = const { Cell::new(0) };
+    static OWN_INPUT: Cell<u32> = const { Cell::new(0) };
+    /// Where the screen is touched to hide the pointer, and the number of that touch once it is
+    /// known. Nobody meant it.
+    static OWN_TOUCH: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static OWN_TOUCH_ID: Cell<Option<u32>> = const { Cell::new(None) };
     /// Where the finger landed on the pill, and whether it has been dragged since.
     static PILL_DRAG: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) };
 }
@@ -83,19 +112,21 @@ fn repaint(hwnd: HWND) {
 
 /// Puts the keyboard where the current mode wants it and shows it.
 fn arrange(hwnd: HWND) {
-    let Some((settings, panel, appears)) = with(|a| {
+    let s = scale(hwnd);
+    let monitor = dock::screen(hwnd).rcMonitor;
+    let Some((settings, room, appears)) = with(|a| {
         a.release_all();
-        (a.settings, a.panel_open(), !std::mem::replace(&mut a.visible, true))
+        a.settle_pad();
+        a.short = (monitor.right - monitor.left).min(monitor.bottom - monitor.top) as f32;
+        (a.shown(), a.needs_room(), !std::mem::replace(&mut a.visible, true))
     }) else {
         return;
     };
-    let s = scale(hwnd);
-    let monitor = dock::screen(hwnd).rcMonitor;
     let (mut w, mut h) = window_size(&settings, monitor.right - monitor.left, monitor.bottom - monitor.top, s);
     let r = match settings.mode {
         Mode::Full | Mode::Split => dock::reserve(hwnd, h),
         Mode::Mini => {
-            if panel {
+            if room {
                 (w, h) = (w.max((panel::MIN_SIZE.0 * s) as i32), h.max((panel::MIN_SIZE.1 * s) as i32));
             }
             undock(hwnd);
@@ -109,9 +140,12 @@ fn arrange(hwnd: HWND) {
     };
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     with(|a| {
+        a.origin = (r.left, r.top);
         a.resize(w, h, s);
         if appears {
             a.enter();
+            a.opened_itself = false;
+            SHOWN_AT.set(unsafe { GetTickCount() });
         }
     });
     set_corners(hwnd, settings.mode == Mode::Mini);
@@ -120,6 +154,7 @@ fn arrange(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_WATCH);
         let _ = KillTimer(Some(hwnd), TIMER_LEAVE);
+        let _ = KillTimer(Some(hwnd), TIMER_PAD);
         let _ = ShowWindow(PILL.get(), SW_HIDE);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
@@ -139,7 +174,7 @@ fn hide(hwnd: HWND) {
     let fading = with(|a| {
         a.release_all();
         let now = a.now();
-        a.visible && !a.panel_open() && a.fx.leave(now)
+        a.visible && !a.page_open() && a.fx.leave(now)
     });
     if fading == Some(true) {
         unsafe { SetTimer(Some(hwnd), TIMER_LEAVE, LEAVE_MS, None) };
@@ -150,16 +185,17 @@ fn hide(hwnd: HWND) {
 }
 
 fn hide_now(hwnd: HWND) {
-    let watch = with(|a| {
+    let (watch, pill) = with(|a| {
         a.release_all();
         a.visible = false;
-        a.open_panel(false);
+        a.close_page();
         a.fx.clear();
         a.typing.forget();
         a.typing.save();
         a.settings.save();
-        a.settings.on(Item::AutoShow)
-    });
+        (a.settings.on(Item::AutoShow), a.settings.on(Item::Pill))
+    })
+    .unwrap_or((false, true));
     undock(hwnd);
     let work = dock::screen(hwnd).rcWork;
     let s = scale(hwnd);
@@ -168,13 +204,34 @@ fn hide_now(hwnd: HWND) {
     SEEN_INPUT.set(input::last_input());
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_LEAVE);
+        let _ = KillTimer(Some(hwnd), TIMER_LEFT);
         let _ = ShowWindow(hwnd, SW_HIDE);
         let (x, y) = (work.right - size - gap, work.bottom - size - gap);
-        let _ = SetWindowPos(PILL.get(), Some(HWND_TOPMOST), x, y, size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if watch == Some(true) {
+        let show = if pill { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        let _ = SetWindowPos(PILL.get(), Some(HWND_TOPMOST), x, y, size, size, SWP_NOACTIVATE | show);
+        if watch {
             SetTimer(Some(hwnd), TIMER_WATCH, WATCH_MS, None);
         }
     }
+}
+
+/// Draws the keyboard once while it is still hidden, so that it opens at once later: setting up
+/// the graphics takes longer than everything else together.
+fn warm_up(hwnd: HWND) {
+    let m = dock::screen(hwnd).rcMonitor;
+    let s = scale(hwnd);
+    let size = with(|a| {
+        a.short = (m.right - m.left).min(m.bottom - m.top) as f32;
+        window_size(&a.shown(), m.right - m.left, m.bottom - m.top, s)
+    });
+    let Some((w, h)) = size else { return };
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, m.left, m.bottom - h, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    with(|a| a.resize(w, h, s));
+    load_wallpaper(hwnd);
+    let top = m.bottom - m.top - h;
+    with(|a| drop(a.paint(hwnd, RECT { left: 0, top, right: w, bottom: top + h })));
 }
 
 fn toggle(hwnd: HWND) {
@@ -187,6 +244,28 @@ fn toggle(hwnd: HWND) {
 fn just_touched() -> bool {
     let (at, now) = (input::last_input(), unsafe { GetTickCount() });
     input::using_touch() && now.wrapping_sub(at) < 1500 && at.wrapping_sub(HIDDEN_AT.get()) as i32 > 0
+}
+
+/// Someone touched the screen just now, but not the keyboard, and after it opened.
+fn touched_elsewhere() -> bool {
+    let (at, now) = (input::last_input(), unsafe { GetTickCount() });
+    let after = |t: u32| at.wrapping_sub(t) as i32;
+    input::using_touch() && now.wrapping_sub(at) < 1500 && after(SHOWN_AT.get()) > 0 && after(OWN_INPUT.get()) > 100
+}
+
+/// The text box the keyboard opened for was left some time ago.
+fn close_by_itself(hwnd: HWND) {
+    let done = with(|a| !a.visible || !a.opened_itself || a.typing.kind != Kind::Nothing);
+    let wait = with(|a| a.touched() || a.page_open()) != Some(false) || dock::on_taskbar() || dock::in_menu();
+    if done == Some(false) && wait {
+        return; // the timer comes again
+    }
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_LEFT);
+    }
+    if done == Some(false) {
+        hide(hwnd);
+    }
 }
 
 /// A tap on a box that already has focus changes nothing that Windows would tell us about.
@@ -207,11 +286,19 @@ fn news(hwnd: HWND) {
         while let Ok(news) = a.typing.helper.news.try_recv() {
             match news {
                 News::Spelling { id, known, words } => a.typing.spelled(id, known, words, &a.settings),
-                News::Field { kind, tapped, answers_tap } => {
+                News::Field { kind, tapped, answers_tap, left } => {
                     if !answers_tap || kind != a.typing.kind {
                         a.typing.forget();
                     }
                     a.typing.kind = kind;
+                    if a.focus_moved() && a.visible {
+                        unsafe { SetTimer(Some(hwnd), TIMER_PAD, PAD_MS, None) };
+                    }
+                    if !left {
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_LEFT) };
+                    } else if a.visible && a.opened_itself && a.settings.on(Item::AutoHide) && touched_elsewhere() {
+                        unsafe { SetTimer(Some(hwnd), TIMER_LEFT, LEFT_MS, None) };
+                    }
                     let wanted = if answers_tap { tapped } else { just_touched() };
                     open |= wanted && kind != Kind::Nothing && !a.visible && a.settings.on(Item::AutoShow);
                 }
@@ -220,9 +307,49 @@ fn news(hwnd: HWND) {
     });
     if open {
         arrange(hwnd);
+        with(|a| a.opened_itself = true);
     } else if with(|a| a.visible) == Some(true) {
         repaint(hwnd);
     }
+}
+
+// ---- the pointer ---------------------------------------------------------
+
+/// The trackpad has not been used for a while. Someone who uses touch has no use for the
+/// pointer, and Windows itself hides it after the next touch.
+fn hide_pointer(hwnd: HWND) {
+    let mut r = RECT::default();
+    let wanted = with(|a| {
+        if a.touched() || a.rolling() {
+            return None; // still busy; look again later
+        }
+        Some(a.visible && a.left_pointer() && !input::using_touch())
+    });
+    let Some(Some(wanted)) = wanted else { return };
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_POINTER);
+        if !wanted || GetWindowRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let at = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        if WindowFromPoint(at) == hwnd {
+            OWN_TOUCH.set(Some((at.x, at.y)));
+            input::touch(at);
+        }
+    }
+}
+
+/// Whether this message belongs to the touch that `hide_pointer` made.
+fn own_touch(msg: u32, id: u32, at: POINT) -> bool {
+    if msg == WM_POINTERDOWN && OWN_TOUCH.get().is_some_and(|(x, y)| (x - at.x).abs() <= 1 && (y - at.y).abs() <= 1) {
+        OWN_TOUCH.set(None);
+        OWN_TOUCH_ID.set(Some(id));
+    }
+    let own = OWN_TOUCH_ID.get() == Some(id);
+    if own && msg == WM_POINTERCAPTURECHANGED || own && msg == WM_POINTERUP {
+        OWN_TOUCH_ID.set(None);
+    }
+    own
 }
 
 // ---- looks ---------------------------------------------------------------
@@ -247,18 +374,41 @@ fn load_wallpaper(hwnd: HWND) {
     });
 }
 
+/// Watches for things that play, or stops doing so.
+fn listen(hwnd: HWND) {
+    with(|a| {
+        let wanted = a.settings.on(Item::Media);
+        if wanted != a.watcher.is_some() {
+            let window = hwnd.0 as isize;
+            a.watcher = wanted.then(|| {
+                media::Watcher::new(move || {
+                    let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_MEDIA, WPARAM(0), LPARAM(0)) };
+                })
+            });
+        }
+    });
+}
+
+fn settle_media(hwnd: HWND) {
+    if with(|a| a.settle_media() && a.visible) == Some(true) {
+        repaint(hwnd);
+    }
+}
+
 fn refresh(hwnd: HWND) {
     let Some(settings) = with(|a| {
         a.refresh();
         a.settings.save();
-        a.settings
+        a.settings.clone()
     }) else {
         return;
     };
+    listen(hwnd);
+    settle_media(hwnd);
     load_wallpaper(hwnd);
     set_backdrop(hwnd);
     set_backdrop(PILL.get());
-    setup::apply(&settings, true);
+    setup::apply(&settings);
     repaint(hwnd);
     repaint(PILL.get());
 }
@@ -345,11 +495,16 @@ fn run(hwnd: HWND, command: Command) {
             show_changed(hwnd);
         }
         Command::Arrange => show_changed(hwnd),
+        Command::Swap => {
+            arrange(hwnd);
+            repaint(hwnd);
+        }
         Command::Refresh => refresh(hwnd),
         Command::MoveTo(x, y) => {
             let (x, y) = keep_on_screen(hwnd, x, y);
             with(|a| {
                 a.settings.mini_at = Some((x, y));
+                a.origin = (x, y);
                 a.unsaved = true;
             });
             unsafe {
@@ -360,6 +515,18 @@ fn run(hwnd: HWND, command: Command) {
         Command::StartRepeat(delay) => unsafe {
             SetTimer(Some(hwnd), TIMER_REPEAT, delay, None);
         },
+        Command::TypeOut => unsafe {
+            SetTimer(Some(hwnd), TIMER_TYPE, TYPE_MS, None);
+        },
+        Command::Website => unsafe {
+            ShellExecuteW(None, w!("open"), &HSTRING::from(bramble::about::WEBSITE), None, None, SW_SHOWNORMAL);
+        },
+        Command::ThemeFolder => {
+            if let Some(folder) = Settings::themes_folder() {
+                let _ = std::fs::create_dir_all(&folder);
+                unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(folder.as_path()), None, None, SW_SHOWNORMAL) };
+            }
+        }
     }
 }
 
@@ -392,14 +559,14 @@ fn resize_mini(hwnd: HWND, w: i32, h: i32) {
     let size = with(|a| {
         // The trackpad keeps its height, so what is left is for the keys.
         let extra = {
-            let with_size = Settings { mini_size: Some(MINI_MIN), ..a.settings };
+            let with_size = Settings { mini_size: Some(MINI_MIN), ..a.shown() };
             window_size(&with_size, i32::MAX, i32::MAX, s).1 - (MINI_MIN.1 as f32 * s) as i32
         };
         let size = (dip(w).clamp(MINI_MIN.0, MINI_MAX.0), dip(h - extra).clamp(MINI_MIN.1, MINI_MAX.1));
         a.settings.mini_size = Some(size);
         a.unsaved = true;
         let m = dock::screen(hwnd).rcMonitor;
-        let (w, h) = window_size(&a.settings, m.right - m.left, m.bottom - m.top, s);
+        let (w, h) = window_size(&a.shown(), m.right - m.left, m.bottom - m.top, s);
         a.fit(w, h, s);
         (w, h)
     });
@@ -411,13 +578,20 @@ fn resize_mini(hwnd: HWND, w: i32, h: i32) {
     }
 }
 
-fn menu(hwnd: HWND) {
-    let Some(visible) = with(|a| a.visible) else { return };
-    match tray::menu(hwnd, visible) {
+fn menu(hwnd: HWND, at: Option<POINT>) {
+    let Some((visible, pill)) = with(|a| (a.visible, a.settings.on(Item::Pill))) else { return };
+    match tray::menu(hwnd, visible, pill, at) {
         Some(tray::Choice::Toggle) => toggle(hwnd),
         Some(tray::Choice::Settings) => {
-            with(|a| a.open_panel(true));
+            with(|a| a.open_settings(Tab::Themes));
             arrange(hwnd);
+        }
+        Some(tray::Choice::Pill) => {
+            with(|a| a.settings.set(Item::Pill, !pill as i32));
+            refresh(hwnd);
+            if !visible {
+                hide_now(hwnd);
+            }
         }
         Some(tray::Choice::Elevate) => elevate(hwnd),
         Some(tray::Choice::Exit) => unsafe {
@@ -448,11 +622,19 @@ fn pointer(hwnd: HWND, msg: u32, wparam: WPARAM) {
         let _ = ClientToScreen(hwnd, &mut origin);
         GetPointerInfo(id, &mut info).is_ok()
     };
+    if own_touch(msg, id, info.ptPixelLocation) {
+        OWN_INPUT.set(input::last_input());
+        return;
+    }
+    if msg == WM_POINTERDOWN {
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_LEFT) }; // still in use
+    }
     let (x, y) = (info.ptPixelLocation.x - origin.x, info.ptPixelLocation.y - origin.y);
     let (x, y, time) = (x as f32, y as f32, info.dwTime);
+    with(|a| a.origin = (origin.x, origin.y));
     let command = with(|a| match msg {
         WM_POINTERDOWN if known => a.finger_down(id, x, y, time, info.pointerType == PT_MOUSE),
-        WM_POINTERUPDATE if known => a.finger_move(id, x, y, origin.x, origin.y, time),
+        WM_POINTERUPDATE if known => a.finger_move(id, x, y, time),
         WM_POINTERUP => a.finger_up(id, x, y, time, info.pointerFlags.contains(POINTER_FLAG_CANCELED)),
         WM_POINTERCAPTURECHANGED => a.finger_up(id, x, y, time, true),
         _ => None,
@@ -461,11 +643,17 @@ fn pointer(hwnd: HWND, msg: u32, wparam: WPARAM) {
     if let Some(c) = command {
         run(hwnd, c);
     }
+    OWN_INPUT.set(input::last_input());
     if msg != WM_POINTERUPDATE {
         if with(|a| a.pad_pending()).unwrap_or(false) {
             unsafe { SetTimer(Some(hwnd), TIMER_TAP, 15, None) };
         }
         with(|a| {
+            if std::mem::take(&mut a.pad_used)
+                && let Some(ms) = a.settings.pointer_stays_ms()
+            {
+                unsafe { SetTimer(Some(hwnd), TIMER_POINTER, ms, None) };
+            }
             if std::mem::take(&mut a.unsaved) {
                 a.settings.save();
             }
@@ -473,6 +661,9 @@ fn pointer(hwnd: HWND, msg: u32, wparam: WPARAM) {
                 unsafe { SetTimer(Some(hwnd), TIMER_CAPTION, CAPTION_MS, None) };
             }
         });
+        if msg != WM_POINTERDOWN {
+            settle_media(hwnd);
+        }
     }
     let touching = info.pointerFlags.contains(POINTER_FLAG_INCONTACT);
     if touching || msg != WM_POINTERUPDATE {
@@ -486,10 +677,15 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => pointer(hwnd, msg, wparam),
             WM_POINTERACTIVATE | WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER if wparam.0 == TIMER_REPEAT => {
-                if with(|a| a.repeat()).unwrap_or(false) {
-                    SetTimer(Some(hwnd), TIMER_REPEAT, REPEAT_MS, None);
+                let every = with(|a| (a.repeat(), a.page_open(), a.settings.repeat_every_ms()));
+                if let Some((true, page, ms)) = every {
+                    SetTimer(Some(hwnd), TIMER_REPEAT, if page { 70 } else { ms }, None);
+                    if page {
+                        repaint(hwnd);
+                    }
                 } else {
                     let _ = KillTimer(Some(hwnd), TIMER_REPEAT);
+                    repaint(hwnd); // the other characters of a key may have come up
                 }
             }
             WM_TIMER if wparam.0 == TIMER_PUT_BACK => {
@@ -498,12 +694,40 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             }
             WM_TIMER if wparam.0 == TIMER_LEAVE => hide_now(hwnd),
             WM_TIMER if wparam.0 == TIMER_WATCH => watch(),
+            WM_TIMER if wparam.0 == TIMER_LEFT => close_by_itself(hwnd),
             WM_TIMER if wparam.0 == TIMER_CAPTION => {
                 let _ = KillTimer(Some(hwnd), TIMER_CAPTION);
                 with(|a| a.caption = None);
                 repaint(hwnd);
             }
             WM_NEWS => news(hwnd),
+            WM_MEDIA => settle_media(hwnd),
+            WM_CLIPS => {
+                if let Some(c) = with(|a| a.clipboard_news()).flatten() {
+                    run(hwnd, c);
+                }
+                if with(|a| a.visible && a.page_shown()) == Some(true) {
+                    repaint(hwnd);
+                }
+            }
+            WM_TIMER if wparam.0 == TIMER_POINTER => hide_pointer(hwnd),
+            WM_TIMER if wparam.0 == TIMER_PAD => {
+                // Not under someone's fingers; the timer comes again.
+                if with(|a| a.touched() || a.page_open()) != Some(true) {
+                    let _ = KillTimer(Some(hwnd), TIMER_PAD);
+                    if with(|a| a.visible && a.focus_moved()) == Some(true) {
+                        arrange(hwnd);
+                    }
+                }
+            }
+            WM_TIMER if wparam.0 == TIMER_TYPE => {
+                let more = with(|a| a.type_next());
+                OWN_INPUT.set(input::last_input());
+                if more != Some(true) {
+                    let _ = KillTimer(Some(hwnd), TIMER_TYPE);
+                    repaint(hwnd);
+                }
+            }
             WM_TIMER if wparam.0 == TIMER_TAP => {
                 with(|a| a.pad_tick(GetTickCount()));
                 if !with(|a| a.pad_pending()).unwrap_or(false) {
@@ -533,10 +757,18 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             dock::WM_APPBAR if wparam.0 as u32 == windows::Win32::UI::Shell::ABN_POSCHANGED => {
                 let _ = PostMessageW(Some(hwnd), WM_RELAYOUT, WPARAM(0), LPARAM(0));
             }
+            // The taskbar came up or moved, and the round button goes above it.
+            WM_SETTINGCHANGE if wparam.0 as u32 == SPI_SETWORKAREA.0 && with(|a| a.visible) == Some(false) => {
+                let _ = PostMessageW(Some(hwnd), WM_RELAYOUT, WPARAM(0), LPARAM(0));
+            }
             WM_SETTINGCHANGE if wparam.0 as u32 == SPI_SETDESKWALLPAPER.0 => {
                 with(|a| a.wallpaper = None);
                 load_wallpaper(hwnd);
                 repaint(hwnd);
+            }
+            // The taskbar turned light or dark.
+            WM_SETTINGCHANGE if lparam.0 != 0 && PCWSTR(lparam.0 as *const u16).as_wide() == w!("ImmersiveColorSet").as_wide() => {
+                tray::recolor(hwnd);
             }
             WM_RELAYOUT => {
                 if with(|a| a.visible).unwrap_or(false) {
@@ -547,8 +779,14 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             }
             WM_TOGGLE => toggle(hwnd),
             tray::WM_TRAY => match lparam.0 as u32 & 0xFFFF {
-                WM_LBUTTONUP => toggle(hwnd),
-                WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),
+                WM_LBUTTONUP => {
+                    toggle(hwnd);
+                    // The tap took focus away from the app; the keys have to go there again.
+                    if dock::on_taskbar() {
+                        dock::focus_top_app();
+                    }
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd, None),
                 _ => {}
             },
             WM_ENDSESSION if wparam.0 != 0 => {
@@ -557,7 +795,7 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     a.typing.save();
                     a.settings.save();
                     // Unless Bramble starts again by itself, the next session needs the Windows one.
-                    setup::apply(&a.settings, a.settings.on(Item::Autostart));
+                    setup::touch_keyboard(&a.settings, a.settings.on(Item::Autostart));
                 });
                 dock::release(hwnd);
             }
@@ -566,7 +804,7 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     a.release_all();
                     a.typing.save();
                     a.settings.save();
-                    setup::apply(&a.settings, false);
+                    setup::touch_keyboard(&a.settings, false);
                 });
                 tray::remove(hwnd);
                 dock::release(hwnd);
@@ -585,7 +823,8 @@ extern "system" fn keyboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
     LRESULT(0)
 }
 
-/// The little button left behind when the keyboard is hidden. Tap opens, drag moves.
+/// The little button left behind when the keyboard is hidden. Tap opens, drag moves, holding it
+/// shows a menu, where it can be hidden as well.
 extern "system" fn pill_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -597,7 +836,11 @@ extern "system" fn pill_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 let p = info.ptPixelLocation;
                 match (msg, PILL_DRAG.get()) {
-                    (WM_POINTERDOWN, _) => PILL_DRAG.set(Some((p.x - r.left, p.y - r.top, false))),
+                    (WM_POINTERDOWN, _) => {
+                        PILL_DRAG.set(Some((p.x - r.left, p.y - r.top, false)));
+                        let right = info.pointerFlags.contains(POINTER_FLAG_SECONDBUTTON);
+                        SetTimer(Some(hwnd), TIMER_HOLD, if right { 1 } else { HOLD_MS }, None);
+                    }
                     (WM_POINTERUPDATE, Some((dx, dy, dragged))) => {
                         let (x, y) = (p.x - dx, p.y - dy);
                         let slop = 10.0 * scale(hwnd);
@@ -608,7 +851,9 @@ extern "system" fn pill_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                     (WM_POINTERUP, Some((_, _, dragged))) => {
                         PILL_DRAG.set(None);
-                        if !dragged && let Ok(keyboard) = FindWindowW(CLASS, None) {
+                        // Windows takes a touch back when it turns out to be a palm.
+                        let tapped = !dragged && !info.pointerFlags.contains(POINTER_FLAG_CANCELED);
+                        if tapped && let Ok(keyboard) = FindWindowW(CLASS, None) {
                             arrange(keyboard);
                         }
                     }
@@ -616,6 +861,17 @@ extern "system" fn pill_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
             }
             WM_POINTERCAPTURECHANGED => PILL_DRAG.set(None),
+            WM_TIMER if wparam.0 == TIMER_HOLD => {
+                let _ = KillTimer(Some(hwnd), TIMER_HOLD);
+                let mut r = RECT::default();
+                // Neither lifted nor dragged since.
+                if let Some((dx, _, false)) = PILL_DRAG.take()
+                    && GetWindowRect(hwnd, &mut r).is_ok()
+                    && let Ok(keyboard) = FindWindowW(CLASS, None)
+                {
+                    menu(keyboard, Some(POINT { x: r.left + dx, y: r.top }));
+                }
+            }
             // Without its button a hidden Bramble would be out of reach, so all of it goes.
             WM_CLOSE => {
                 if let Ok(keyboard) = FindWindowW(CLASS, None) {
@@ -657,7 +913,10 @@ fn only_instance() -> Result<bool> {
             WaitForSingleObject(mutex, 5000);
             return Ok(true);
         }
-        if let Ok(running) = FindWindowW(CLASS, None) {
+        // Started twice at sign-in: one is enough, and nobody asked to see it.
+        if !setup::has("--startup")
+            && let Ok(running) = FindWindowW(CLASS, None)
+        {
             let _ = PostMessageW(Some(running), WM_TOGGLE, WPARAM(0), LPARAM(0));
         }
         Ok(false)
@@ -702,18 +961,28 @@ fn main() -> Result<()> {
             settings.save();
         }
         let hwnd = create(CLASS, w!("Bramble Keyboard"), Some(keyboard_proc))?;
-        APP.set(Some(App::new(settings, Helper::start(hwnd))?));
+        APP.set(Some(App::new(settings.clone(), Helper::start(hwnd))?));
+        with(|a| {
+            a.clipboard = Some(Clipboard::start(hwnd, WM_CLIPS, Settings::clips_folder()));
+            a.refresh();
+        });
+        listen(hwnd); // takes a moment, on its own thread
         let pill = create(PILL_CLASS, w!("Bramble"), Some(pill_proc))?;
         PILL.set(pill);
         set_corners(pill, true);
         set_backdrop(pill);
         tray::add(hwnd);
-        setup::apply(&settings, true);
+        setup::apply(&settings);
         if setup::in_charge() {
             // The tablet may have no other keyboard, so Windows brings this one back if it crashes.
             let _ = RegisterApplicationRestart(w!("--startup"), RESTART_NO_PATCH | RESTART_NO_REBOOT);
         }
-        if setup::has("--startup") { hide_now(hwnd) } else { arrange(hwnd) }
+        if setup::has("--startup") {
+            hide_now(hwnd);
+            warm_up(hwnd);
+        } else {
+            arrange(hwnd);
+        }
 
         let mut msg = MSG::default();
         'run: loop {
@@ -723,10 +992,16 @@ fn main() -> Result<()> {
                 }
                 DispatchMessageW(&msg);
             }
-            if with(|a| a.visible && a.fx.busy()) == Some(true) {
-                // One frame per screen refresh, with input handled in between.
-                repaint(hwnd);
-                let _ = UpdateWindow(hwnd);
+            let (moving, rolling) = with(|a| (a.moving(), a.rolling())).unwrap_or_default();
+            if moving || rolling {
+                // One step per screen refresh, with input handled in between.
+                if rolling {
+                    with(|a| a.roll());
+                }
+                if moving {
+                    repaint(hwnd);
+                    let _ = UpdateWindow(hwnd);
+                }
                 let _ = DwmFlush();
             } else {
                 let _ = WaitMessage();

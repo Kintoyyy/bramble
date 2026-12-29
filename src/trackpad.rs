@@ -1,7 +1,7 @@
 //! Turns finger contacts on the trackpad into mouse output.
 //!
 //! One finger moves, tap clicks, tap-then-drag drags, two fingers scroll,
-//! two-finger tap right-clicks. In select mode the first slide presses the left button
+//! two fingers sideways go back and forward, two-finger tap right-clicks. In select mode the first slide presses the left button
 //! and keeps it down across finger lifts, so long selections do not need a long pad.
 //!
 //! Three things keep the pointer precise: slow movement is scaled down, shaky contacts are
@@ -20,6 +20,18 @@ pub enum Out {
     Scroll { vertical: i32, horizontal: i32 },
     Down(Button),
     Up(Button),
+    /// To the previous or next page, as with the side buttons of a mouse.
+    Back,
+    Forward,
+}
+
+/// What two fingers moving sideways do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Swipe {
+    Scroll,
+    #[default]
+    LeftIsBack,
+    RightIsBack,
 }
 
 const TAP_MS: u32 = 220;
@@ -27,28 +39,58 @@ const TAP_MS: u32 = 220;
 pub const TAP_HOLD_MS: u32 = 170;
 const SLOP: f32 = 9.0;
 /// Smallest wheel step sent; keeps scrolling smooth without flooding apps.
-const WHEEL_STEP: f32 = 10.0;
+const WHEEL_STEP: f32 = 5.0;
+/// How long a flick rolls on, more or less.
+const ROLL_MS: f32 = 380.0;
+/// In wheel units per millisecond: slower than this it stops, and faster it never gets.
+const ROLL_MIN: f32 = 0.06;
+const ROLL_MAX: f32 = 24.0;
 /// Movement this shortly before lifting is a rolling fingertip, not a wish, if the finger
 /// was resting before that.
 const LIFT_MS: u32 = 60;
 const LIFT_MAX: f32 = 14.0;
 const REST_MS: u32 = 160;
+/// Two fingers have to go this far before it is clear whether they mean up or sideways.
+const DECIDE: f32 = 10.0;
+/// And this far sideways to turn a page.
+const TURN: f32 = 56.0;
+
+/// Wheel units for every step of the thumb on the scroll strip, which is short.
+const STRIP_GAIN: f32 = 2.8;
+/// Speed of an arrow that is held, in wheel units per millisecond: at first, and at most.
+const GLIDE: f32 = 0.9;
+const GLIDE_MAX: f32 = 5.0;
+/// How long it takes to get faster.
+const GLIDE_MS: f32 = 1100.0;
 
 /// How the trackpad behaves; from the settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Feel {
     /// Pointer pixels per finger pixel at a normal pace.
     pub speed: f32,
-    pub accelerate: bool,
+    /// How much faster a fast finger is; 0 is not at all, 1 is normal.
+    pub accelerate: f32,
     pub tap_click: bool,
     pub tap_drag: bool,
     pub scroll: f32,
+    /// How far a flick rolls on; 0 is not at all, 1 is normal.
+    pub momentum: f32,
     pub scroll_reversed: bool,
+    pub swipe: Swipe,
 }
 
 impl Default for Feel {
     fn default() -> Self {
-        Self { speed: 0.75, accelerate: true, tap_click: true, tap_drag: true, scroll: 1.0, scroll_reversed: false }
+        Self {
+            speed: 0.75,
+            accelerate: 1.0,
+            tap_click: true,
+            tap_drag: true,
+            scroll: 1.0,
+            momentum: 1.0,
+            scroll_reversed: false,
+            swipe: Swipe::default(),
+        }
     }
 }
 
@@ -57,8 +99,8 @@ impl Feel {
     fn gain(&self, pace: f32) -> f32 {
         // Below a relaxed pace someone is aiming: down to half speed.
         let careful = 0.5 + 0.5 * (pace / 0.25).min(1.0);
-        let hurry = if self.accelerate { ((pace - 0.5) / 2.0).clamp(0.0, 1.0) } else { 0.0 };
-        self.speed * careful * (1.0 + 1.6 * hurry)
+        let hurry = ((pace - 0.5) / 2.0).clamp(0.0, 1.0);
+        self.speed * careful * (1.0 + 1.6 * hurry * self.accelerate)
     }
 }
 
@@ -76,6 +118,50 @@ struct Finger {
     pace: f32,
 }
 
+/// Scrolling that goes on after a flick, or while an arrow is held.
+#[derive(Clone, Copy, Debug)]
+struct Roll {
+    speed: (f32, f32),
+    rest: (f32, f32),
+    last: f64,
+    held: bool,
+}
+
+/// The thumb on the scroll strip.
+#[derive(Clone, Copy, Debug)]
+struct Thumb {
+    y0: f32,
+    y: f32,
+    t: u32,
+    moved: bool,
+    pace: f32,
+    rest: f32,
+    /// Speed of the wheel, and what was left of the flick before.
+    wheel: f32,
+    carried: f32,
+}
+
+/// Takes the whole wheel steps out of `rest`.
+fn step(rest: &mut f32) -> i32 {
+    if rest.abs() < WHEEL_STEP {
+        return 0;
+    }
+    let whole = rest.trunc();
+    *rest -= whole;
+    whole as i32
+}
+
+/// Where two fingers are going.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Course {
+    #[default]
+    Unclear,
+    Upright,
+    Sideways,
+    /// The page was turned; one per swipe.
+    Turned,
+}
+
 #[derive(Default)]
 pub struct Trackpad {
     pub scale: f32,
@@ -90,7 +176,17 @@ pub struct Trackpad {
     held: bool,
     release_at: Option<u32>,
     rest: (f32, f32),
+    course: Course,
+    /// Speed of the wheel while scrolling, in units per millisecond: sideways and upright.
+    wheel: (f32, f32),
+    wheeled_at: u32,
+    /// What was left of the last flick when the fingers came back.
+    carried: (f32, f32),
+    roll: Option<Roll>,
+    /// How far two fingers have gone.
+    gone: (f32, f32),
     selecting: bool,
+    thumb: Option<Thumb>,
 }
 
 impl Trackpad {
@@ -107,13 +203,50 @@ impl Trackpad {
         self.release_at.is_some()
     }
 
+    /// Whether `roll` has to be called for every frame.
+    pub fn rolling(&self) -> bool {
+        self.roll.is_some()
+    }
+
+    pub fn stop_rolling(&mut self) {
+        self.roll = None;
+    }
+
+    /// Goes on scrolling after a flick. `now` is in milliseconds and only compared to itself.
+    pub fn roll(&mut self, now: f64) -> Option<Out> {
+        let r = self.roll.as_mut()?;
+        let ms = if r.last < 0.0 { 8.0 } else { (now - r.last).clamp(0.0, 40.0) as f32 };
+        r.last = now;
+        r.rest.0 += r.speed.0 * ms;
+        r.rest.1 += r.speed.1 * ms;
+        // Held, it gets faster and faster instead.
+        let change = if r.held { (ms / GLIDE_MS).exp() } else { (-ms / (ROLL_MS * self.feel.momentum)).exp() };
+        r.speed = (r.speed.0 * change, r.speed.1 * change);
+        if r.held {
+            r.speed.1 = r.speed.1.clamp(-GLIDE_MAX, GLIDE_MAX);
+        }
+        let (horizontal, vertical) = (step(&mut r.rest.0), step(&mut r.rest.1));
+        if r.speed.0.hypot(r.speed.1) < ROLL_MIN {
+            self.roll = None;
+        }
+        (vertical != 0 || horizontal != 0).then_some(Out::Scroll { vertical, horizontal })
+    }
+
     pub fn down(&mut self, id: u32, x: f32, y: f32, t: u32) -> Vec<Out> {
         let mut out = Vec::new();
+        // A finger stops the roll. If it swipes again the same way, that adds up.
+        if self.fingers.is_empty() {
+            let speed = self.roll.take().map_or((0.0, 0.0), |r| r.speed);
+            self.carried = speed;
+            self.wheel = (0.0, 0.0);
+        }
         if self.fingers.is_empty() {
             self.started = t;
             self.most_fingers = 0;
             self.moved = false;
             self.rest = (0.0, 0.0);
+            self.course = Course::Unclear;
+            self.gone = (0.0, 0.0);
             self.recent.clear();
             self.release_at = None; // a finger is back: keep holding, this may be a drag
         }
@@ -175,20 +308,27 @@ impl Trackpad {
                 })
             }
             (2, 2) => {
+                f.pace += (dx.hypot(dy) / self.scale / dt - f.pace) * 0.4;
+                // Fast fingers want to get somewhere far away.
+                let hurry = 1.0 + 1.5 * ((f.pace - 0.6) / 2.4).clamp(0.0, 1.0);
+                let upright = self.feel.swipe != Swipe::Scroll;
+                if upright && let Some(turn) = self.swipe(dx / 2.0, dy / 2.0) {
+                    return turn;
+                }
                 // Each finger reports separately, so each contributes half. The content
                 // follows the fingers, at 1.6x since the pad is smaller than the screen.
                 let way = if self.feel.scroll_reversed { -1.0 } else { 1.0 };
-                let k = way * self.feel.scroll * 1.6 * 120.0 / (100.0 * self.scale) / 2.0;
-                self.rest.0 -= dx * k;
-                self.rest.1 += dy * k;
-                let step = |r: &mut f32| {
-                    if r.abs() < WHEEL_STEP {
-                        return 0;
-                    }
-                    let whole = r.trunc();
-                    *r -= whole;
-                    whole as i32
-                };
+                let k = way * hurry * self.feel.scroll * 1.6 * 120.0 / (100.0 * self.scale) / 2.0;
+                let by = (if upright { 0.0 } else { -dx * k }, dy * k);
+                self.rest.0 += by.0;
+                self.rest.1 += by.1;
+                // Both fingers together; coming to rest counts more than picking up.
+                let now = (by.0 * 2.0 / dt, by.1 * 2.0 / dt);
+                let same_way = now.0 * self.wheel.0 + now.1 * self.wheel.1 >= 0.0;
+                let ease = if same_way { 0.22 } else { 0.6 };
+                self.wheel.0 += (now.0 - self.wheel.0) * ease;
+                self.wheel.1 += (now.1 - self.wheel.1) * ease;
+                self.wheeled_at = t;
                 let horizontal = step(&mut self.rest.0);
                 let vertical = step(&mut self.rest.1);
                 (vertical != 0 || horizontal != 0).then_some(Out::Scroll { vertical, horizontal })
@@ -198,9 +338,34 @@ impl Trackpad {
         }
     }
 
+    /// Decides between scrolling and turning a page. None means this is for scrolling.
+    fn swipe(&mut self, dx: f32, dy: f32) -> Option<Option<Out>> {
+        self.gone.0 += dx / self.scale;
+        self.gone.1 += dy / self.scale;
+        let (x, y) = self.gone;
+        if self.course == Course::Unclear {
+            if x.hypot(y) < DECIDE {
+                return Some(None);
+            }
+            self.course = if x.abs() > y.abs() * 1.4 { Course::Sideways } else { Course::Upright };
+        }
+        match self.course {
+            Course::Upright => None,
+            Course::Sideways if x.abs() >= TURN => {
+                self.course = Course::Turned;
+                let back = (x < 0.0) == (self.feel.swipe == Swipe::LeftIsBack);
+                Some(Some(if back { Out::Back } else { Out::Forward }))
+            }
+            _ => Some(None),
+        }
+    }
+
     pub fn up(&mut self, id: u32, t: u32) -> Vec<Out> {
         let before = self.fingers.len();
         self.fingers.retain(|f| f.id != id);
+        if before == 2 && self.fingers.len() == 1 && self.most_fingers == 2 {
+            self.let_roll(t);
+        }
         if self.fingers.len() == before || !self.fingers.is_empty() {
             return Vec::new();
         }
@@ -230,6 +395,80 @@ impl Trackpad {
         out
     }
 
+    /// The first of two fingers lifted: was that a flick?
+    fn let_roll(&mut self, t: u32) {
+        let before = std::mem::take(&mut self.carried);
+        if self.feel.momentum <= 0.0 || t.wrapping_sub(self.wheeled_at) > 50 || !self.moved {
+            return;
+        }
+        self.flick(self.wheel, before, self.rest);
+    }
+
+    /// Lets the wheel go at this speed. `before` is what was left of the flick before.
+    fn flick(&mut self, wheel: (f32, f32), before: (f32, f32), rest: (f32, f32)) {
+        let along = before.0 * wheel.0 + before.1 * wheel.1 > 0.0;
+        let carry = if along { 0.7 } else { 0.0 };
+        let mut speed = (wheel.0 + before.0 * carry, wheel.1 + before.1 * carry);
+        let fast = speed.0.hypot(speed.1);
+        if fast > ROLL_MAX {
+            speed = (speed.0 * ROLL_MAX / fast, speed.1 * ROLL_MAX / fast);
+        }
+        // Someone who scrolls slowly wants to stay close to where they let go.
+        let ease = ((fast - 0.3) / 0.9).clamp(0.0, 1.0);
+        speed = (speed.0 * ease, speed.1 * ease);
+        if fast * ease > ROLL_MIN {
+            self.roll = Some(Roll { speed, rest, last: -1.0, held: false });
+        }
+    }
+
+    // ---- scroll strip ----------------------------------------------------
+
+    /// A thumb lands on the strip, which works like a scroll bar: down is down.
+    pub fn strip_down(&mut self, y: f32, t: u32) {
+        let carried = self.roll.take().map_or(0.0, |r| r.speed.1);
+        self.thumb = Some(Thumb { y0: y, y, t, moved: false, pace: 0.0, rest: 0.0, wheel: 0.0, carried });
+    }
+
+    pub fn strip_motion(&mut self, y: f32, t: u32) -> Option<Out> {
+        let thumb = self.thumb.as_mut()?;
+        if !thumb.moved {
+            if (y - thumb.y0).abs() >= SLOP * 0.6 * self.scale {
+                (thumb.moved, thumb.y, thumb.t) = (true, y, t);
+            }
+            return None;
+        }
+        let dt = t.wrapping_sub(thumb.t).clamp(4, 50) as f32;
+        let dy = (y - thumb.y) / self.scale;
+        (thumb.y, thumb.t) = (y, t);
+        thumb.pace += (dy.abs() / dt - thumb.pace) * 0.4;
+        let hurry = 1.0 + 1.5 * ((thumb.pace - 0.5) / 2.0).clamp(0.0, 1.0);
+        let by = -dy * hurry * self.feel.scroll * STRIP_GAIN;
+        thumb.rest += by;
+        let now = by / dt;
+        thumb.wheel += (now - thumb.wheel) * if now * thumb.wheel >= 0.0 { 0.35 } else { 0.7 };
+        let vertical = step(&mut thumb.rest);
+        (vertical != 0).then_some(Out::Scroll { vertical, horizontal: 0 })
+    }
+
+    pub fn strip_up(&mut self, t: u32) {
+        let Some(thumb) = self.thumb.take() else { return };
+        if self.feel.momentum > 0.0 && thumb.moved && t.wrapping_sub(thumb.t) <= 50 {
+            self.flick((0.0, thumb.wheel), (0.0, thumb.carried), (0.0, thumb.rest));
+        }
+    }
+
+    /// One notch for a tap on an arrow.
+    pub fn notch(&mut self, up: bool) -> Out {
+        self.roll = None;
+        Out::Scroll { vertical: if up { 120 } else { -120 }, horizontal: 0 }
+    }
+
+    /// The arrow is still held: goes on until `strip_up` or `stop_rolling`.
+    pub fn glide(&mut self, up: bool) {
+        let speed = GLIDE * self.feel.scroll.max(0.4);
+        self.roll = Some(Roll { speed: (0.0, if up { speed } else { -speed }), rest: (0.0, 0.0), last: -1.0, held: true });
+    }
+
     /// Undoes the slip of a finger that was resting and then lifted off.
     fn take_back(&mut self, t: u32) -> Vec<Out> {
         let age = |at: u32| t.wrapping_sub(at);
@@ -257,6 +496,8 @@ impl Trackpad {
     }
 
     pub fn cancel(&mut self) -> Vec<Out> {
+        self.roll = None;
+        self.thumb = None;
         self.fingers.clear();
         self.let_go()
     }
@@ -289,6 +530,48 @@ mod tests {
         }
         p.up(1, steps * 8 + 1000);
         total
+    }
+
+    /// Wheel units while a thumb slides along the strip, and after it has let go.
+    fn slide(p: &mut Trackpad, step: f32, steps: u32, wait: u32) -> (i32, i32) {
+        let units = |o: Option<Out>| if let Some(Out::Scroll { vertical, horizontal: 0 }) = o { vertical } else { 0 };
+        p.strip_down(300.0, 1000);
+        let during = (1..=steps).map(|i| units(p.strip_motion(300.0 + i as f32 * step, 1000 + i * 8))).sum();
+        p.strip_up(1000 + steps * 8 + wait);
+        let mut after = 0;
+        for i in 0..2000 {
+            after += units(p.roll(i as f64 * 8.0));
+        }
+        assert!(!p.rolling());
+        (during, after)
+    }
+
+    #[test]
+    fn the_strip_works_like_a_scroll_bar() {
+        let (during, after) = slide(&mut pad(), 0.8, 90, 0);
+        assert!(during < -100, "down is down: {during}");
+        assert_eq!(after, 0, "slowly, it stays where it is let go");
+        let (during, after) = slide(&mut pad(), -14.0, 14, 0);
+        assert!(during > 400 && after > 400, "a flick rolls on: {during} {after}");
+        assert_eq!(slide(&mut pad(), -14.0, 14, 200).1, 0, "but not after a rest");
+        assert_eq!(slide(&mut pad(), 0.5, 6, 0), (0, 0), "a tap does nothing");
+        let mut calm = Trackpad::new(1.0, Feel { momentum: 0.0, ..Feel::default() });
+        assert_eq!(slide(&mut calm, -14.0, 14, 0).1, 0);
+    }
+
+    #[test]
+    fn a_held_arrow_goes_on_until_it_is_let_go() {
+        let mut p = pad();
+        assert_eq!(p.notch(false), Out::Scroll { vertical: -120, horizontal: 0 });
+        p.glide(false);
+        let far = |p: &mut Trackpad, from: u32| -> i32 {
+            (from..from + 125).filter_map(|i| p.roll(i as f64 * 8.0)).map(|o| if let Out::Scroll { vertical, .. } = o { vertical } else { 0 }).sum()
+        };
+        let (first, third) = (far(&mut p, 0), { far(&mut p, 125); far(&mut p, 250) });
+        assert!(first < -600 && third < first * 2, "faster with time: {first} {third}");
+        assert!(third > -5100 && p.rolling());
+        p.stop_rolling();
+        assert_eq!(p.roll(9000.0), None);
     }
 
     #[test]
@@ -355,8 +638,8 @@ mod tests {
             let mut p = Trackpad::new(1.0, Feel { speed, accelerate, ..Feel::default() });
             stroke(&mut p, 20.0, 10)
         };
-        assert!(with(1.5, true) > with(0.75, true) * 18 / 10);
-        assert!(with(0.75, false) < with(0.75, true));
+        assert!(with(1.5, 1.0) > with(0.75, 1.0) * 18 / 10);
+        assert!(with(0.75, 0.0) < with(0.75, 1.0) && with(0.75, 1.0) < with(0.75, 2.0));
     }
 
     #[test]
@@ -442,6 +725,98 @@ mod tests {
         assert!(p.up(1, 1200).is_empty());
         assert!(p.motion(2, 90.0, 200.0, 1210).is_empty(), "leftover finger is inert");
         assert!(p.up(2, 1220).is_empty());
+    }
+
+    /// Two fingers going (dx, dy) per step, and what comes of it.
+    fn pair(p: &mut Trackpad, dx: f32, dy: f32, steps: u32) -> Vec<Out> {
+        p.down(1, 0.0, 0.0, 1000);
+        p.down(2, 60.0, 0.0, 1005);
+        let mut out = Vec::new();
+        for i in 1..=steps {
+            for (id, x) in [(1, 0.0), (2, 60.0)] {
+                out.extend(p.motion(id, x + i as f32 * dx, i as f32 * dy, 1010 + i * 8));
+            }
+        }
+        p.up(1, 3000);
+        p.up(2, 3000);
+        out
+    }
+
+    #[test]
+    fn two_fingers_sideways_turn_one_page() {
+        assert_eq!(pair(&mut pad(), -9.0, 1.0, 40), [Out::Back]);
+        assert_eq!(pair(&mut pad(), 9.0, -1.0, 40), [Out::Forward]);
+        assert_eq!(pair(&mut pad(), 9.0, 0.0, 3), [], "a short slip is nothing");
+        let feel = Feel { swipe: Swipe::RightIsBack, ..Feel::default() };
+        assert_eq!(pair(&mut Trackpad::new(1.0, feel), 9.0, 0.0, 40), [Out::Back]);
+        let feel = Feel { swipe: Swipe::Scroll, ..Feel::default() };
+        let wheel = pair(&mut Trackpad::new(1.0, feel), 9.0, 0.0, 40);
+        assert!(!wheel.is_empty() && wheel.iter().all(|o| matches!(o, Out::Scroll { vertical: 0, .. })));
+    }
+
+    /// Flicks down over `px` pixels per 8 ms, lifts, and lets it roll. Returns what was
+    /// scrolled by the fingers and by the roll.
+    fn flick(p: &mut Trackpad, px: f32, start: u32) -> (i32, i32) {
+        let sum = |outs: Vec<Out>| outs.iter().map(|o| if let Out::Scroll { vertical, .. } = o { *vertical } else { 0 }).sum::<i32>();
+        p.down(1, 0.0, 0.0, start);
+        p.down(2, 60.0, 0.0, start);
+        let mut by_hand = 0;
+        for i in 1..=12 {
+            for (id, x) in [(1, 0.0), (2, 60.0)] {
+                by_hand += sum(p.motion(id, x, i as f32 * px, start + i * 8));
+            }
+        }
+        p.up(1, start + 100);
+        p.up(2, start + 104);
+        let mut rolled = 0;
+        let mut t = 0.0;
+        while p.rolling() && t < 300.0 {
+            t += 8.0;
+            rolled += sum(p.roll(t).into_iter().collect());
+        }
+        (by_hand, rolled)
+    }
+
+    #[test]
+    fn a_flick_rolls_on_and_another_one_goes_faster() {
+        let mut p = pad();
+        let (by_hand, first) = flick(&mut p, 16.0, 1000);
+        assert!(first > by_hand / 2, "{by_hand} by hand, {first} rolling");
+        let (_, second) = flick(&mut p, 16.0, 1500);
+        assert!(second > first * 12 / 10, "{first} then {second}");
+        for i in 0..2000 {
+            p.roll(1000.0 + i as f64 * 8.0);
+        }
+        assert!(!p.rolling(), "it has to stop some time");
+    }
+
+    #[test]
+    fn slow_scrolling_and_no_momentum_do_not_roll() {
+        assert_eq!(flick(&mut pad(), 1.2, 1000).1, 0);
+        let still = Feel { momentum: 0.0, ..Feel::default() };
+        assert_eq!(flick(&mut Trackpad::new(1.0, still), 16.0, 1000).1, 0);
+        let mut p = pad();
+        flick(&mut p, 16.0, 1000);
+        assert!(p.rolling());
+        p.down(1, 0.0, 0.0, 1400);
+        assert!(!p.rolling(), "a finger stops it");
+        p.up(1, 1450);
+        assert!(!p.rolling());
+    }
+
+    #[test]
+    fn faster_fingers_scroll_further() {
+        let far = |step: f32, n: u32| {
+            let out = pair(&mut pad(), 0.0, step, n);
+            out.iter().map(|o| if let Out::Scroll { vertical, .. } = o { *vertical } else { 0 }).sum::<i32>()
+        };
+        assert!(far(20.0, 10) > far(2.0, 100) * 13 / 10, "{} {}", far(20.0, 10), far(2.0, 100));
+    }
+
+    #[test]
+    fn scrolling_does_not_turn_pages_or_drift() {
+        let out = pair(&mut pad(), 4.0, 9.0, 60);
+        assert!(!out.is_empty() && out.iter().all(|o| matches!(o, Out::Scroll { horizontal: 0, .. })), "{out:?}");
     }
 
     #[test]
