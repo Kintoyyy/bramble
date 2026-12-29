@@ -1,0 +1,4 @@
+/target
+/dist
+# Every theme and page, made by `cargo run --example snapshot`. The README uses a few, in docs/images.
+/screenshots

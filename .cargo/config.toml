@@ -1,0 +1,6 @@
+# Native ARM64 build without Visual Studio: Rust's gnullvm toolchain, with the linker from
+# llvm-mingw. Its bin folder has to be on PATH.
+[target.aarch64-pc-windows-gnullvm]
+linker = "aarch64-w64-mingw32-clang.exe"
+# Link the runtime in, so the .exe runs on its own.
+rustflags = ["-C", "target-feature=+crt-static"]

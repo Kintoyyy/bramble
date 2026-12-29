@@ -1,0 +1,724 @@
+//! Keyboard state: what each finger is doing and what that sends.
+//! Window changes are returned as `Command`s so they run without `App` borrowed.
+
+use crate::helper::Helper;
+use crate::input::{self, Batch, PRESS, RELEASE, caps_lock_on};
+use crate::typing::{Edit, Typing};
+use bramble::layout::{Action, Control, Key, Layout, Mode, Rect, Target, Zone, is_navigation, repeats, vk};
+use bramble::mods::{Mod, Mods};
+use bramble::motion::Fx;
+use bramble::panel::{Button as PanelButton, Panel, PanelTarget};
+use bramble::render::{Live, Look, Painter, Strip};
+use bramble::settings::{Item, Settings, Tab};
+use bramble::slide::Slide;
+use bramble::theme::{Style, Theme};
+use bramble::trackpad::{Button, Out, Trackpad};
+use bramble::wallpaper::{Blurred, SHRINK};
+use bramble::words::Tap;
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::core::Result;
+
+pub const REPEAT_MS: u32 = 33;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    Hide,
+    SetMode(Mode),
+    /// The settings or the page changed in a way that moves things around.
+    Arrange,
+    /// The settings changed how things look or what Windows should do.
+    Refresh,
+    /// Put the window's top-left corner here (screen pixels).
+    MoveTo(i32, i32),
+    /// New size of the mini keyboard in pixels.
+    Resize(i32, i32),
+    StartRepeat(u32),
+}
+
+enum Held {
+    /// `shift` is held just for this key because select mode is on.
+    Key { index: usize, code: u16, shift: bool },
+    /// Space types on release, because it might turn into a slide.
+    Space { index: usize, slide: Slide, typed: bool },
+    /// Did its job on touch-down; `again` is repeated while it is held.
+    Done { index: usize, again: Option<&'static [u16]> },
+    Mod { index: usize, which: Mod },
+    Control { index: usize, which: Control },
+    Suggestion(usize),
+    Panel(PanelTarget),
+    Grip { dx: i32, dy: i32 },
+    /// Distance from the finger to the corner being dragged.
+    Resize { dx: f32, dy: f32 },
+    Pad,
+    PadButton(Button),
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub visible: bool,
+    /// Something was dragged and is not saved yet.
+    pub unsaved: bool,
+    pub fx: Fx,
+    pub typing: Typing,
+    /// Name of the button that was just pressed.
+    pub caption: Option<&'static str>,
+    pub painter: Painter,
+    layout: Layout,
+    nav: bool,
+    panel: Option<Panel>,
+    /// Shown in place of a button's title once it has done its job.
+    status: Option<&'static str>,
+    mods: Mods,
+    pad: Trackpad,
+    /// Where the trackpad has put the pointer.
+    pointer: (i32, i32),
+    select: bool,
+    caps: bool,
+    fingers: Vec<(u32, Held)>,
+    repeating: Option<u32>,
+    /// Modifiers were engaged for the current two-finger scroll.
+    scroll_mods: bool,
+    target: Option<ID2D1HwndRenderTarget>,
+    base: Option<(Look, ID2D1Bitmap)>,
+    /// Blurred wallpaper for the Glass theme, and the same as a picture on the GPU.
+    pub wallpaper: Option<Blurred>,
+    frost: Option<ID2D1Bitmap>,
+    started: std::time::Instant,
+}
+
+impl App {
+    pub fn new(settings: Settings, helper: Helper) -> Result<Self> {
+        let mut painter = Painter::new(Theme::new(settings.theme(), settings.accent()))?;
+        painter.use_settings(&settings);
+        Ok(Self {
+            settings,
+            visible: false,
+            unsaved: false,
+            fx: Fx::new(settings.motion()),
+            typing: Typing::new(helper),
+            caption: None,
+            painter,
+            layout: Layout::new(&settings, false, 800.0, 300.0, 1.0),
+            nav: false,
+            panel: None,
+            status: None,
+            mods: Mods::default(),
+            pad: Trackpad::new(1.0, settings.feel()),
+            pointer: (0, 0),
+            select: false,
+            caps: caps_lock_on(),
+            fingers: Vec::new(),
+            repeating: None,
+            scroll_mods: false,
+            target: None,
+            base: None,
+            wallpaper: None,
+            frost: None,
+            started: std::time::Instant::now(),
+        })
+    }
+
+    /// Milliseconds, for animations.
+    pub fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32, scale: f32) {
+        self.release_all();
+        self.typing.forget();
+        self.fx.clear();
+        self.pad = Trackpad::new(scale, self.settings.feel());
+        self.fit(w, h, scale);
+    }
+
+    /// Lays everything out again for a new size, keeping what the fingers are doing.
+    pub fn fit(&mut self, w: i32, h: i32, scale: f32) {
+        self.layout = Layout::new(&self.settings, self.nav, w as f32, h as f32, scale);
+        if let Some(p) = &self.panel {
+            self.panel = Some(Panel::new(p.tab, w as f32, h as f32, scale));
+        }
+        self.base = None;
+        if let Some(t) = &self.target {
+            let size = D2D_SIZE_U { width: w as u32, height: h as u32 };
+            if unsafe { t.Resize(&size) }.is_err() {
+                self.target = None;
+            }
+        }
+    }
+
+    /// Takes over settings that do not move anything.
+    pub fn refresh(&mut self) {
+        self.painter.use_settings(&self.settings);
+        self.pad.feel = self.settings.feel();
+        self.fx.level = self.settings.motion();
+        self.base = None;
+        self.frost = None;
+    }
+
+    pub fn panel_open(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    pub fn open_panel(&mut self, open: bool) {
+        self.status = None;
+        self.panel = open.then(|| Panel::new(Tab::Look, self.layout.width, self.layout.height, self.layout.scale));
+    }
+
+    /// Lets the keys fly in from the bottom middle.
+    pub fn enter(&mut self) {
+        if self.panel.is_none() {
+            let now = self.now();
+            self.fx.enter(self.layout.width / 2.0, self.layout.height, now);
+        }
+    }
+
+    // ---- sending ---------------------------------------------------------
+
+    fn press(&mut self, code: u16) -> bool {
+        self.mods.begin_key();
+        let mut b = Batch::default();
+        b.mods(self.mods.sync(true));
+        let shift = self.select && is_navigation(code) && !self.mods.active(Mod::Shift);
+        if shift {
+            b.key(vk::SHIFT, PRESS);
+        }
+        b.key(code, PRESS).send();
+        shift
+    }
+
+    fn release(&mut self, code: u16, shift: bool) {
+        self.mods.end_key();
+        let mut b = Batch::default();
+        b.key(code, RELEASE);
+        if shift {
+            b.key(vk::SHIFT, RELEASE);
+        }
+        b.mods(self.mods.sync(false)).send();
+        if code == vk::CAPITAL {
+            self.caps = !self.caps;
+        }
+    }
+
+    fn tap(&mut self, code: u16) {
+        let shift = self.press(code);
+        self.release(code, shift);
+    }
+
+    fn chord(&mut self, keys: &[u16]) {
+        self.mods.begin_key(); // spends a waiting modifier so it cannot leak into the next key
+        self.mods.end_key();
+        Batch::default().mods(self.mods.sync(false)).chord(keys).send();
+    }
+
+    fn edit(&mut self, edit: Edit) {
+        Batch::default().mods(self.mods.sync(false)).replace(edit.back, &edit.text).send();
+    }
+
+    fn mouse(&mut self, outs: Vec<Out>) {
+        let mut b = Batch::default();
+        for out in outs {
+            match out {
+                Out::Down(_) => {
+                    self.typing.forget(); // the click may move the cursor
+                    self.mods.begin_key();
+                    b.mods(self.mods.sync(true)).mouse(out);
+                }
+                Out::Up(_) => {
+                    self.mods.end_key();
+                    b.mouse(out).mods(self.mods.sync(false));
+                }
+                Out::Scroll { .. } => {
+                    if !std::mem::replace(&mut self.scroll_mods, true) {
+                        self.mods.begin_key();
+                        b.mods(self.mods.sync(true)); // Ctrl + scroll zooms
+                    }
+                    b.mouse(out);
+                }
+                Out::Move(dx, dy) => {
+                    let all = input::desktop();
+                    self.pointer.0 = (self.pointer.0 + dx).clamp(all.left, all.right - 1);
+                    self.pointer.1 = (self.pointer.1 + dy).clamp(all.top, all.bottom - 1);
+                    b.pointer_to(self.pointer, all);
+                }
+            }
+        }
+        b.send();
+    }
+
+    fn set_select(&mut self, on: bool) {
+        self.select = on;
+        let outs = self.pad.set_selecting(on);
+        self.mouse(outs);
+    }
+
+    /// Types spaces that were waiting to see whether they become a slide, so that
+    /// fast typing keeps its order.
+    fn flush_spaces(&mut self) {
+        let mut waiting = 0;
+        for (_, held) in &mut self.fingers {
+            if let Held::Space { slide, typed, .. } = held
+                && !slide.sliding
+                && !std::mem::replace(typed, true)
+            {
+                waiting += 1;
+            }
+        }
+        for _ in 0..waiting {
+            self.type_space();
+        }
+    }
+
+    fn type_space(&mut self) {
+        if self.select {
+            self.set_select(false);
+        }
+        if self.shortcut() {
+            self.typing.forget();
+        } else if let Some(e) = self.typing.finish(&mut self.settings, &self.layout) {
+            self.edit(e);
+        }
+        self.tap(vk::SPACE);
+    }
+
+    /// Whether the next key is part of a shortcut rather than text.
+    fn shortcut(&self) -> bool {
+        [Mod::Ctrl, Mod::Alt, Mod::Win].into_iter().any(|m| self.mods.active(m))
+    }
+
+    /// The character a key will type right now, in lower case, and whether it is a capital.
+    fn char_of(&self, key: &Key) -> Option<(char, bool)> {
+        let one = |s: &str| s.chars().next().filter(|c| c.is_ascii() && s.len() == 1);
+        let shift = self.mods.active(Mod::Shift);
+        if self.mods.active(Mod::Fn) && key.fn_action.is_some() {
+            return Some((one(key.fn_label)?, false));
+        }
+        match key.char()? {
+            c if c.is_ascii_lowercase() => Some((c, shift != self.caps)),
+            _ if shift => Some((one(key.shift)?, false)),
+            c => Some((c, false)),
+        }
+    }
+
+    /// Tells the word helper about a key before it is sent. Returns true if there is nothing
+    /// left to send.
+    fn follow(&mut self, key: &Key, code: u16, x: f32, y: f32) -> bool {
+        match self.char_of(key) {
+            _ if self.shortcut() => self.typing.forget(),
+            _ if code == vk::BACK => {
+                if let Some(e) = self.typing.deleted(&self.settings) {
+                    self.edit(e);
+                    return true;
+                }
+            }
+            Some((ch, upper)) => {
+                let near = self.layout.letters_near(x, y, &self.settings.aim);
+                self.typing.typed(Tap { ch, upper, near, x, y }, &mut self.settings, &self.layout);
+            }
+            None => self.typing.forget(),
+        }
+        false
+    }
+
+    // ---- fingers ---------------------------------------------------------
+
+    /// `x, y` are relative to the window; `sx, sy` is its position on screen.
+    pub fn finger_down(&mut self, id: u32, x: f32, y: f32, time: u32, is_mouse: bool) -> Option<Command> {
+        if self.fx.leaving() {
+            return None;
+        }
+        if let Some(p) = &self.panel {
+            let handle = self.layout.hit(x, y).filter(|t| matches!(t, Target::Grip));
+            let held = match (p.hit(x, y), handle) {
+                (Some(t), _) => Held::Panel(t),
+                (None, Some(_)) => Held::Grip { dx: x as i32, dy: y as i32 },
+                _ => return None,
+            };
+            self.fingers.push((id, held));
+            return None;
+        }
+        if !self.typing.strip.is_empty() && self.layout.strip.contains(x, y) {
+            let n = self.typing.strip.len();
+            let i = (0..n).find(|i| self.layout.strip.slice(*i, n).contains(x, y))?;
+            self.fingers.push((id, Held::Suggestion(i)));
+            return None;
+        }
+        let bonus = |ch| self.typing.bonus(ch);
+        let plain = self.shortcut() || self.mods.active(Mod::Fn) || !self.settings.on(Item::Learn);
+        let target = if plain { self.layout.hit(x, y) } else { self.layout.aimed(x, y, &self.settings.aim, bonus) }?;
+        let held = match target {
+            Target::Key(index) => return self.key_down(id, index, x, y, time),
+            Target::Grip => Held::Grip { dx: x as i32, dy: y as i32 },
+            Target::Resize => Held::Resize { dx: self.layout.width - x, dy: self.layout.height - y },
+            // The mouse pointer cannot drive the pad that is driving it.
+            Target::Pad if is_mouse => return None,
+            Target::Pad => {
+                self.pointer = input::pointer();
+                let outs = self.pad.down(id, x, y, time);
+                self.mouse(outs);
+                Held::Pad
+            }
+            Target::PadLeft => self.pad_button(Button::Left),
+            Target::PadRight => self.pad_button(Button::Right),
+        };
+        self.fingers.push((id, held));
+        None
+    }
+
+    fn pad_button(&mut self, b: Button) -> Held {
+        self.mouse(vec![Out::Down(b)]);
+        Held::PadButton(b)
+    }
+
+    fn key_down(&mut self, id: u32, index: usize, x: f32, y: f32, time: u32) -> Option<Command> {
+        let placed = self.layout.keys[index];
+        let key = placed.key;
+        let action = match key.fn_action {
+            Some(a) if self.mods.active(Mod::Fn) => a,
+            _ => key.action,
+        };
+        self.fx.press(index, x, y, self.started.elapsed().as_secs_f64() * 1000.0);
+        self.caption = (placed.zone == Zone::Bar && !key.name.is_empty()).then_some(key.name);
+        self.flush_spaces();
+        let held = match action {
+            Action::Mod(which) => {
+                self.mods.press(which, time);
+                Held::Mod { index, which }
+            }
+            Action::Control(which) => Held::Control { index, which },
+            Action::Select => {
+                self.typing.forget();
+                self.set_select(!self.select);
+                Held::Done { index, again: None }
+            }
+            Action::Chord(keys) => {
+                if key.char().is_none() {
+                    self.typing.forget();
+                } else {
+                    self.follow(&key, 0, x, y); // a symbol on the Fn layer
+                }
+                if self.select {
+                    self.set_select(false);
+                }
+                self.chord(keys);
+                Held::Done { index, again: repeats(action).then_some(keys) }
+            }
+            Action::Key(vk::SPACE) if placed.zone == Zone::Keys => {
+                Held::Space { index, slide: Slide::new(x, y, self.layout.scale), typed: false }
+            }
+            Action::Key(code) => {
+                if self.select && !is_navigation(code) {
+                    self.set_select(false);
+                }
+                if self.follow(&key, code, x, y) {
+                    Held::Done { index, again: None }
+                } else {
+                    let shift = self.press(code);
+                    Held::Key { index, code, shift }
+                }
+            }
+        };
+        let again = matches!(held, Held::Key { .. } | Held::Space { .. } | Held::Done { again: Some(_), .. }) && repeats(action);
+        self.fingers.push((id, held));
+        self.repeating = again.then_some(id);
+        again.then_some(Command::StartRepeat(self.settings.repeat_delay_ms()))
+    }
+
+    pub fn finger_move(&mut self, id: u32, x: f32, y: f32, sx: i32, sy: i32, time: u32) -> Option<Command> {
+        let now = self.now();
+        let held = self.fingers.iter_mut().find(|(i, _)| *i == id).map(|(_, h)| h)?;
+        match held {
+            Held::Pad => {
+                self.fx.trace(x, y, now);
+                let outs = self.pad.motion(id, x, y, time);
+                self.mouse(outs);
+            }
+            Held::Space { slide, typed: false, .. } => {
+                let codes = slide.motion(x, y);
+                if !codes.is_empty() {
+                    self.typing.forget();
+                }
+                for code in codes {
+                    self.tap(code);
+                }
+            }
+            Held::Grip { dx, dy } if self.layout.mode == Mode::Mini => {
+                return Some(Command::MoveTo(sx + x as i32 - *dx, sy + y as i32 - *dy));
+            }
+            Held::Resize { dx, dy } => return Some(Command::Resize((x + *dx) as i32, (y + *dy) as i32)),
+            _ => {}
+        }
+        None
+    }
+
+    pub fn finger_up(&mut self, id: u32, x: f32, y: f32, time: u32, cancelled: bool) -> Option<Command> {
+        let at = self.fingers.iter().position(|(i, _)| *i == id)?;
+        let (_, held) = self.fingers.remove(at);
+        if self.repeating == Some(id) {
+            self.repeating = None;
+        }
+        if let Held::Key { index, .. } | Held::Space { index, .. } | Held::Done { index, .. } | Held::Mod { index, .. } | Held::Control { index, .. } = &held {
+            let now = self.now();
+            self.fx.release(*index, now);
+        }
+        match held {
+            Held::Key { code, shift, .. } => self.release(code, shift),
+            Held::Space { slide, typed, .. } => {
+                if !slide.sliding && !typed && !cancelled {
+                    self.type_space();
+                }
+            }
+            Held::Mod { which, .. } => {
+                let tapped = self.mods.release(which, time) && !cancelled;
+                let mut b = Batch::default();
+                b.mods(self.mods.sync(false));
+                if tapped {
+                    b.chord(&[crate::input::mod_vk(which)]);
+                }
+                b.send();
+            }
+            Held::Control { index, which } if !cancelled && self.layout.hit(x, y) == Some(Target::Key(index)) => {
+                return Some(self.control(which));
+            }
+            Held::Suggestion(i) if !cancelled && self.layout.strip.contains(x, y) => {
+                if let Some(e) = self.typing.pick(i, &mut self.settings, &self.layout) {
+                    self.edit(e);
+                }
+            }
+            Held::Panel(t) if !cancelled && self.panel.as_ref().is_some_and(|p| p.hit(x, y) == Some(t)) => {
+                return self.choose(t);
+            }
+            Held::Pad => {
+                let outs = if cancelled { self.pad.cancel() } else { self.pad.up(id, time) };
+                self.mouse(outs);
+                if std::mem::take(&mut self.scroll_mods) {
+                    self.mods.end_key();
+                    Batch::default().mods(self.mods.sync(false)).send();
+                }
+            }
+            Held::PadButton(b) => self.mouse(vec![Out::Up(b)]),
+            _ => {}
+        }
+        None
+    }
+
+    fn control(&mut self, c: Control) -> Command {
+        match c {
+            Control::Hide => Command::Hide,
+            Control::Mode(m) => Command::SetMode(m),
+            Control::Trackpad => {
+                let on = self.settings.on(Item::Trackpad);
+                self.settings.set(Item::Trackpad, !on as usize);
+                Command::Arrange
+            }
+            Control::Navigate => {
+                self.nav = !self.nav;
+                Command::Arrange
+            }
+            Control::Settings => {
+                self.open_panel(true);
+                Command::Arrange
+            }
+        }
+    }
+
+    fn choose(&mut self, t: PanelTarget) -> Option<Command> {
+        let item = match t {
+            PanelTarget::Close => {
+                self.open_panel(false);
+                return Some(Command::Arrange);
+            }
+            PanelTarget::Tab(tab) => {
+                let l = &self.layout;
+                self.panel = Some(Panel::new(tab, l.width, l.height, l.scale));
+                self.status = None;
+                return None;
+            }
+            PanelTarget::Button(PanelButton::Forget) => {
+                self.typing.words.forget();
+                self.typing.save();
+                self.settings.aim = Default::default();
+                self.status = Some("Forgotten");
+                return Some(Command::Refresh);
+            }
+            PanelTarget::Button(PanelButton::Reset) => {
+                let (s, new) = (self.settings, Settings::default());
+                self.settings = Settings { mode: s.mode, aim: s.aim, installed: s.installed, ..new };
+                return Some(Command::Arrange);
+            }
+            PanelTarget::Flip(item) => {
+                let on = self.settings.on(item);
+                self.settings.set(item, !on as usize);
+                item
+            }
+            PanelTarget::Choose(item, i) => {
+                self.settings.set(item, i);
+                item
+            }
+        };
+        let moves = matches!(item, Item::Height | Item::Spacing | Item::FunctionRow | Item::Trackpad | Item::Place);
+        Some(if moves { Command::Arrange } else { Command::Refresh })
+    }
+
+    /// Auto-repeat; returns false when the timer can stop.
+    pub fn repeat(&mut self) -> bool {
+        let Some(id) = self.repeating else { return false };
+        match self.fingers.iter_mut().find(|(i, _)| *i == id).map(|(_, h)| h) {
+            Some(Held::Key { code, .. }) => {
+                Batch::default().key(*code, PRESS).send();
+                self.typing.forget();
+                true
+            }
+            Some(Held::Done { again: Some(keys), .. }) => {
+                Batch::default().chord(keys).send();
+                true
+            }
+            Some(Held::Space { slide, typed, .. }) if !slide.sliding => {
+                *typed = true;
+                self.type_space();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn pad_pending(&self) -> bool {
+        self.pad.pending()
+    }
+
+    pub fn pad_tick(&mut self, now: u32) {
+        let outs = self.pad.tick(now);
+        self.mouse(outs);
+    }
+
+    /// Lets go of everything, so nothing stays stuck when the keyboard changes or goes away.
+    pub fn release_all(&mut self) {
+        let mut b = Batch::default();
+        for (_, held) in std::mem::take(&mut self.fingers) {
+            match held {
+                Held::Key { code, shift, .. } => {
+                    b.key(code, RELEASE);
+                    if shift {
+                        b.key(vk::SHIFT, RELEASE);
+                    }
+                }
+                Held::PadButton(button) => {
+                    b.mouse(Out::Up(button));
+                }
+                _ => {}
+            }
+        }
+        b.send();
+        self.repeating = None;
+        self.scroll_mods = false;
+        self.set_select(false);
+        let outs = self.pad.cancel();
+        self.mouse(outs);
+        self.mods.reset();
+        Batch::default().mods(self.mods.sync(false)).send();
+    }
+
+    // ---- painting --------------------------------------------------------
+
+    /// `at` is where the window is on its monitor.
+    pub fn paint(&mut self, hwnd: HWND, at: RECT) -> Result<()> {
+        let (w, h) = (self.layout.width as u32, self.layout.height as u32);
+        let now = self.now();
+        self.fx.advance(now);
+        if self.target.is_none() {
+            self.base = None;
+            self.frost = None;
+            self.painter.forget_brushes();
+            self.target = Some(create_target(&self.painter, hwnd, w, h)?);
+        }
+        let target = self.target.clone().unwrap();
+        let look = Look::of(&self.mods, self.caps);
+        if self.panel.is_none() && self.base.as_ref().is_none_or(|(l, _)| *l != look) {
+            unsafe {
+                let off = target.CreateCompatibleRenderTarget(None, None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+                off.BeginDraw();
+                self.painter.paint_base(&off, &self.layout, look)?;
+                off.EndDraw(None, None)?;
+                self.base = Some((look, off.GetBitmap()?));
+            }
+        }
+        if self.frost.is_none()
+            && self.painter.theme.style == Style::Frosted
+            && let Some(b) = &self.wallpaper
+        {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let size = D2D_SIZE_U { width: b.width, height: b.height };
+            self.frost = Some(unsafe { target.CreateBitmap(size, Some(b.pixels.as_ptr().cast()), b.width * 4, &props)? });
+        }
+        let shrunk = |v: i32| v as f32 / SHRINK as f32;
+        let part = D2D_RECT_F { left: shrunk(at.left), top: shrunk(at.top), right: shrunk(at.right), bottom: shrunk(at.bottom) };
+        let frost = self.frost.as_ref().map(|b| (b, part));
+
+        let button = |b| self.fingers.iter().any(|(_, h)| matches!(h, Held::PadButton(x) if *x == b));
+        let contacts: Vec<_> = self.pad.contacts().collect();
+        let live = Live {
+            fx: &self.fx,
+            mods: &self.mods,
+            caps: self.caps,
+            select: self.select,
+            contacts: &contacts,
+            pad_left: button(Button::Left),
+            pad_right: button(Button::Right),
+            strip: (!self.typing.strip.is_empty()).then(|| Strip {
+                words: &self.typing.strip,
+                marked: self.typing.marked,
+                pressed: self.fingers.iter().find_map(|(_, h)| match h {
+                    Held::Suggestion(i) => Some(*i),
+                    _ => None,
+                }),
+            }),
+            caption: self.caption,
+        };
+        let done = unsafe {
+            target.BeginDraw();
+            let drawn = match &self.panel {
+                Some(p) => {
+                    let pressed = self.fingers.iter().find_map(|(_, h)| match h {
+                        Held::Panel(t) => Some(*t),
+                        _ => None,
+                    });
+                    let all = Rect::new(0.0, 0.0, w as f32, h as f32);
+                    self.painter
+                        .paint_background(&target, all, frost)
+                        .and_then(|_| self.painter.paint_panel(&target, p, &self.settings, pressed, self.status))
+                }
+                None => self.painter.paint_frame(&target, &self.layout, look, &self.base.as_ref().unwrap().1, frost, &live),
+            };
+            target.EndDraw(None, None).and(drawn)
+        };
+        if let Err(e) = &done
+            && e.code() == D2DERR_RECREATE_TARGET
+        {
+            self.target = None; // the GPU was reset, e.g. after sleep; the caller repaints
+        }
+        done
+    }
+}
+
+pub fn create_target(p: &Painter, hwnd: HWND, w: u32, h: u32) -> Result<ID2D1HwndRenderTarget> {
+    // 96 DPI makes one Direct2D unit one pixel; scaling is done by the layout.
+    // Premultiplied alpha is what lets the see-through themes show what is behind the window.
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+        hwnd,
+        pixelSize: D2D_SIZE_U { width: w, height: h },
+        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    };
+    unsafe { p.factory().CreateHwndRenderTarget(&props, &window) }
+}
