@@ -17,4 +17,4 @@ An on-screen touch keyboard with a trackpad for Windows 11 on ARM64. Rust, Direc
 - No network code. Nothing typed in terminals, remote sessions, code editors or password boxes may be corrected or stored.
 - A new setting goes into `SPECS` in `src/settings.rs`, a new action bar button into `TOOLS` in `src/layout.rs`.
 - After changing keys, themes or the action bar, run `cargo run --example website -- docs/data.js`.
-- `docs/` is the website, published by GitHub Pages as it is. It has no build step.
+- `docs/` is the website, published by GitHub Pages as it is. It has no build step. Keep `docs/google*.html`: it proves to Google Search Console who owns the site.
